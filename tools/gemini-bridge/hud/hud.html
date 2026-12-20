@@ -1,0 +1,157 @@
+<div class="ag-shell" data-expanded="false" data-minimized="false" data-theme="light">
+  <!-- 透明点击外部收起遮罩 -->
+  <div class="ag-backdrop" id="ag-backdrop" hidden="hidden"></div>
+
+  <!-- 居中悬浮胶囊岛 (Floating Pill) -->
+  <div class="ag-pill-bar" id="ag-pill-bar" role="toolbar" aria-label="Hi Gemini 协同工具栏">
+    <!-- 左：可点击状态下拉胶囊 -->
+    <div class="ag-session-wrap">
+      <button type="button" class="ag-session-trigger" id="ag-session-menu-btn" aria-expanded="false" title="查看会话绑定状态与操作">
+        <span class="ag-dot" id="ag-status-dot"></span>
+        <span class="ag-mode-full" id="ag-status-text">Mode A (内置) · 未绑定</span>
+        <span class="ag-mode-short" id="ag-status-text-short">Mode A · 未绑定</span>
+        <span class="ag-caret">▾</span>
+      </button>
+      <div class="ag-popover" id="ag-session-popover" hidden="hidden" role="menu">
+        <div class="ag-popover-meta" id="ag-popover-meta">尚未检测到活跃反重力会话</div>
+        <div class="ag-session-list" id="ag-session-list" hidden="hidden"></div>
+        <div class="ag-popover-sep"></div>
+        <button type="button" class="ag-menu-item" id="ag-bind-btn" role="menuitem">🔗 绑定当前页</button>
+        <button type="button" class="ag-menu-item" id="ag-new-chat-btn" role="menuitem">🆕 解绑 / 新建会话</button>
+        <button type="button" class="ag-menu-item ag-mode-b-only" id="ag-tile-btn" role="menuitem">◫ 重新并排 (55/45)</button>
+      </div>
+    </div>
+
+    <span class="ag-divider"></span>
+
+    <!-- 中：组装发送 -->
+    <button type="button" class="ag-compose-trigger" id="ag-toggle-drawer-btn" title="展开/收起协同投递卡片">
+      <span>✨ 组装发送</span>
+    </button>
+
+    <span class="ag-divider"></span>
+
+    <!-- 右：分段式回传按钮 + 最小化 -->
+    <div class="ag-split-group">
+      <button type="button" class="ag-split-toggle" id="ag-summarize-toggle" aria-pressed="false" data-active="false" title="开启后先让 Gemini 汇总多轮结论再提取落盘">✦ 汇总</button>
+      <button type="button" class="ag-split-primary" id="ag-harvest-btn" title="无损提取最新回复的原尺寸图片/SVG 与 GFM Markdown 并回传反重力">📥 回传反重力</button>
+    </div>
+
+    <button type="button" class="ag-min-btn" id="ag-minimize-btn" title="最小化到侧边圆标">—</button>
+  </div>
+
+  <!-- 最小化侧边圆标 -->
+  <button type="button" class="ag-orb" id="ag-orb-btn" hidden="hidden" title="点击展开 Hi Gemini">✦</button>
+
+  <!-- 轻量悬浮微状态提示 -->
+  <div class="ag-toast" id="ag-toast" data-kind="info" hidden="hidden">
+    <span class="ag-toast-text" id="ag-toast-text"></span>
+    <button type="button" class="ag-toast-close" id="ag-toast-close" aria-label="关闭提示">×</button>
+  </div>
+
+  <!-- 3 层紧凑型 Chatbox 卡片 -->
+  <div class="ag-drawer" id="ag-drawer" data-drag="false" hidden="hidden">
+    <div class="ag-drag-overlay" id="ag-drag-overlay">
+      <span>📎 松开挂载文件或图片</span>
+    </div>
+
+    <!-- 第 1 层：单行头部控制栏（意图分段 + 上下文步进 + 预览） -->
+    <div class="ag-card-header">
+      <div class="ag-segmented" id="ag-intent-pills" role="radiogroup" aria-label="意图模式"></div>
+      <div class="ag-context-inline" id="ag-context-inline" data-enabled="true" data-custom="false">
+        <label class="ag-ctx-toggle" title="是否附带最近反重力纯对话摘要">
+          <input type="checkbox" id="ag-include-context" checked="checked" />
+          <span>附带</span>
+        </label>
+        <div class="ag-stepper" id="ag-turns-stepper">
+          <button type="button" class="ag-step-btn" id="ag-turns-dec" aria-label="减少轮数">−</button>
+          <span class="ag-step-val" id="ag-turns-val">3</span>
+          <button type="button" class="ag-step-btn" id="ag-turns-inc" aria-label="增加轮数">+</button>
+        </div>
+        <span class="ag-ctx-unit" id="ag-turns-unit">轮</span>
+        <button type="button" class="ag-custom-turns-badge" id="ag-custom-turns-badge" hidden="hidden" title="当前为跨轮自定义勾选，点击恢复连续范围模式">
+          <span id="ag-custom-turns-text">已选 0 条</span>
+          <span class="ag-reset-icon">↺</span>
+        </button>
+        <button type="button" class="ag-density-btn" id="ag-density-toggle" data-density="auto" aria-pressed="false" title="摘要密度：自动按意图匹配，点击切换至完整无截断模式">标准</button>
+        <button type="button" class="ag-eye-btn" id="ag-preview-btn" aria-expanded="false" data-custom="false" title="展开近期研发记录并勾选需要附带的轮次">👁 摘要</button>
+      </div>
+    </div>
+
+    <!-- 当前意图模式轻量特性副标题 + 可选 Gemini 工具芯片 -->
+    <div class="ag-meta-row">
+      <div class="ag-mode-hint" id="ag-mode-hint"></div>
+      <div class="ag-tool-pills">
+        <button type="button" class="ag-tool-pill" id="ag-tool-canvas" data-active="false" aria-pressed="false" title="发送前自动点亮 Gemini Canvas（实时文档/原型面板）">🎨 Canvas</button>
+        <button type="button" class="ag-tool-pill" id="ag-tool-research" data-active="false" aria-pressed="false" title="发送前自动点亮 Gemini Deep Research（深度全网调研）">🌐 Deep Research</button>
+      </div>
+    </div>
+
+    <!-- 可勾选轮次与脱敏摘要内联展开面板（与 @ 项目互斥） -->
+    <div class="ag-turn-picker" id="ag-preview-box" hidden="hidden" role="region" aria-label="近期研发记录选择与预览">
+      <div class="ag-tp-header">
+        <span class="ag-tp-status" id="ag-tp-status">正在读取近期记录…</span>
+        <div class="ag-tp-actions">
+          <button type="button" class="ag-tp-act ag-tp-strip-btn" id="ag-tp-strip-trivial-btn" hidden="hidden" title="一键取消勾选已选中的提交/确认等事务轮">去事务</button>
+          <button type="button" class="ag-tp-act" id="ag-tp-clear-btn">全不选</button>
+          <button type="button" class="ag-tp-act" id="ag-tp-reset-btn">近3轮</button>
+          <button type="button" class="ag-tp-close" id="ag-tp-close-btn" aria-label="收起摘要列表">✕</button>
+        </div>
+      </div>
+      <div class="ag-tp-list" id="ag-tp-list"></div>
+    </div>
+
+    <!-- 第 2 层：自动长高输入框（支持 ⌘V 直贴截图） -->
+    <textarea id="ag-prompt-input" class="ag-textarea" rows="3" placeholder="输入本次需求、架构问题或走查要点…（支持 ⌘V 直贴截图，⌘↵ 发送，Esc 收起）"></textarea>
+
+    <!-- 第 3 层：内嵌底栏（贴图/文件/@项目/芯片 + 收起/发送） -->
+    <div class="ag-card-footer">
+      <div class="ag-footer-left">
+        <button type="button" class="ag-chip-btn" id="ag-paste-clip-btn" title="贴入系统剪贴板截图">📎 贴图</button>
+        <label class="ag-chip-btn ag-file-label" title="选择任意文档、代码、视频或图片（也可直接拖拽至卡片）">
+          <span>📁 文件</span>
+          <input type="file" id="ag-file-input" multiple="multiple" hidden="hidden" />
+        </label>
+        <div class="ag-ws-wrap">
+          <button type="button" class="ag-chip-btn" id="ag-workspace-btn" aria-expanded="false" title="快速勾选工作区源码文件或未提交 Git Diff（自动合并为 1 个附件）">@ 项目</button>
+          <div class="ag-ws-popover" id="ag-workspace-popover" hidden="hidden">
+            <label class="ag-ws-diff-row">
+              <input type="checkbox" id="ag-git-diff-check" />
+              <span>⚡ 附带当前 Git Diff (未提交变更)</span>
+            </label>
+            <input type="text" id="ag-ws-search" class="ag-ws-search" placeholder="搜索项目文件路径…" />
+            <div class="ag-ws-section-label" id="ag-ws-section-label" hidden="hidden"></div>
+            <div class="ag-ws-file-list" id="ag-ws-file-list"></div>
+            <div class="ag-ws-footer">
+              <span class="ag-ws-summary" id="ag-ws-summary">已选 0 个文件</span>
+              <div class="ag-ws-actions">
+                <button type="button" class="ag-cancel-btn" id="ag-ws-clear-btn">清空</button>
+                <button type="button" class="ag-send-btn ag-ws-done-btn" id="ag-ws-done-btn">完成</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="ag-thumbs" id="ag-thumbs"></div>
+        <span class="ag-micro-hint" id="ag-image-hint" hidden="hidden"></span>
+      </div>
+      <div class="ag-footer-right">
+        <button type="button" class="ag-cancel-btn" id="ag-collapse-btn">收起</button>
+        <button type="button" class="ag-send-btn" id="ag-send-btn">
+          <span id="ag-send-label">🚀 发送</span>
+          <kbd class="ag-kbd">⌘↵</kbd>
+        </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 视口级缩略图悬停大图预览 -->
+  <div class="ag-thumb-preview" id="ag-thumb-preview" hidden="hidden">
+    <img id="ag-thumb-preview-img" alt="图片预览" />
+  </div>
+
+  <!-- 点击高清大图灯箱 -->
+  <div class="ag-lightbox" id="ag-lightbox" hidden="hidden" role="dialog" aria-modal="true" aria-label="高清大图预览">
+    <button type="button" class="ag-lightbox-close" id="ag-lightbox-close" aria-label="关闭大图预览">×</button>
+    <img id="ag-lightbox-img" alt="高清大图预览" />
+  </div>
+</div>

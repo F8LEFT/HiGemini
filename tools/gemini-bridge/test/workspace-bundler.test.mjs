@@ -1,0 +1,156 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import {
+  createWorkspaceBundleFile,
+  listRecentWorkspaceFiles,
+  listSmartWorkspaceFiles,
+} from '../src/workspace-bundler.mjs';
+
+test('listRecentWorkspaceFiles ignores node_modules/.git/binaries, filters query, and sorts newest first', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-files-'));
+  try {
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(ws, 'node_modules', 'pkg'), { recursive: true });
+    fs.mkdirSync(path.join(ws, '.git'), { recursive: true });
+
+    const oldFile = path.join(ws, 'src', 'old.mjs');
+    const newFile = path.join(ws, 'src', 'hud.js');
+    fs.writeFileSync(oldFile, 'export const a = 1;\n', 'utf8');
+    fs.writeFileSync(newFile, 'export const b = 2;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'logo.png'), 'binary');
+    fs.writeFileSync(path.join(ws, 'node_modules', 'pkg', 'index.js'), 'ignored');
+    fs.writeFileSync(path.join(ws, '.git', 'HEAD'), 'ref: refs/heads/main');
+
+    const nowSec = Date.now() / 1000;
+    fs.utimesSync(oldFile, nowSec - 60, nowSec - 60);
+    fs.utimesSync(newFile, nowSec, nowSec);
+
+    const all = listRecentWorkspaceFiles(ws, { limit: 10 });
+    assert.deepEqual(all.map((f) => f.relPath), ['src/hud.js', 'src/old.mjs']);
+
+    const filtered = listRecentWorkspaceFiles(ws, { query: 'hud', limit: 10 });
+    assert.deepEqual(filtered.map((f) => f.relPath), ['src/hud.js']);
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('createWorkspaceBundleFile merges multiple files + git diff into one markdown file with safe fences', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-bundle-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  try {
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'doc.md'), '# Title\n```js\nconsole.log(1);\n```\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'app.ts'), 'export const x: number = 42;\n', 'utf8');
+
+    const bundle = await createWorkspaceBundleFile(ws, {
+      filePaths: ['src/doc.md', 'src/app.ts'],
+      includeGitDiff: true,
+      now: 1700000000000,
+      gitDiffFn: async () => ({
+        ok: true,
+        hasChanges: true,
+        statusText: 'M src/app.ts',
+        diff: '-export const x = 1;\n+export const x: number = 42;',
+      }),
+    });
+
+    assert.ok(bundle);
+    assert.equal(bundle.filename, 'workspace-context-1700000000000.md');
+    assert.equal(bundle.fileCount, 2);
+    assert.equal(bundle.includedDiff, true);
+    assert.ok(bundle.filePath.startsWith(tmpGlobal), 'Bundle temp file must live in global tmp dir');
+    assert.equal(fs.existsSync(path.join(ws, '.antigravity')), false, 'Bundler must NOT create workspace .antigravity/');
+
+    const text = fs.readFileSync(bundle.filePath, 'utf8');
+    assert.ok(text.includes('## Uncommitted Git Diff'));
+    assert.ok(text.includes('M src/app.ts'));
+    assert.ok(text.includes('## === File: src/doc.md ==='));
+    assert.ok(text.includes('````markdown'), 'Should widen fence to 4 backticks when file contains triple backticks');
+    assert.ok(text.includes('## === File: src/app.ts ==='));
+
+    await assert.rejects(
+      () => createWorkspaceBundleFile(ws, { filePaths: ['../../etc/passwd'] }),
+      /不允许访问工作区外路径/
+    );
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('listSmartWorkspaceFiles returns uncommitted files when dirty, last commit when clean, search across repo, and recent outside git', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-smart-'));
+  const nonGit = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-nogit-'));
+  const git = (...args) => execFileSync('git', args, { cwd: ws, encoding: 'utf8' });
+  try {
+    // Outside git -> recent fallback
+    fs.writeFileSync(path.join(nonGit, 'note.md'), '# hello\n', 'utf8');
+    const nonGitRes = await listSmartWorkspaceFiles(nonGit, { limit: 10 });
+    assert.equal(nonGitRes.source, 'recent');
+    assert.deepEqual(nonGitRes.files.map((f) => f.relPath), ['note.md']);
+
+    // Initialize temp git repo with initial commit
+    git('init');
+    git('config', 'user.email', 'test@example.com');
+    git('config', 'user.name', 'Test User');
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(path.join(ws, 'src', 'base.js'), 'export const base = 1;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'README.md'), '# Demo\n', 'utf8');
+    git('add', '-A');
+    git('commit', '-m', 'chore: init');
+
+    // Second commit with only src/committed.js
+    fs.writeFileSync(path.join(ws, 'src', 'committed.js'), 'export const c = 2;\n', 'utf8');
+    git('add', 'src/committed.js');
+    git('commit', '-m', 'feat: add committed');
+
+    // Clean repo -> must list ONLY last commit's files
+    const cleanRes = await listSmartWorkspaceFiles(ws, { limit: 20 });
+    assert.equal(cleanRes.source, 'last_commit');
+    assert.ok(cleanRes.commitHash);
+    assert.deepEqual(cleanRes.files.map((f) => f.relPath), ['src/committed.js']);
+    assert.equal(cleanRes.files[0].gitStatus, 'A');
+
+    // Dirty repo (modified + untracked) -> must list ONLY uncommitted files
+    fs.writeFileSync(path.join(ws, 'src', 'base.js'), 'export const base = 99;\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'src', 'new-file.js'), 'export const n = 3;\n', 'utf8');
+    const dirtyRes = await listSmartWorkspaceFiles(ws, { limit: 20 });
+    assert.equal(dirtyRes.source, 'uncommitted');
+    const dirtyMap = new Map(dirtyRes.files.map((f) => [f.relPath, f.gitStatus]));
+    assert.equal(dirtyMap.size, 2);
+    assert.equal(dirtyMap.get('src/base.js'), 'M');
+    assert.equal(dirtyMap.get('src/new-file.js'), '?');
+
+    // Search query -> searches across full workspace and keeps gitStatus
+    const searchRes = await listSmartWorkspaceFiles(ws, { query: 'base', limit: 20 });
+    assert.equal(searchRes.source, 'search');
+    assert.equal(searchRes.files[0].relPath, 'src/base.js');
+    assert.equal(searchRes.files[0].gitStatus, 'M');
+
+    const readmeSearch = await listSmartWorkspaceFiles(ws, { query: 'readme', limit: 20 });
+    assert.equal(readmeSearch.source, 'search');
+    assert.deepEqual(readmeSearch.files.map((f) => f.relPath), ['README.md']);
+
+    // Commit everything -> clean again -> switches back to latest commit's files
+    git('add', '-A');
+    git('commit', '-m', 'feat: commit changes');
+    const afterCommit = await listSmartWorkspaceFiles(ws, { limit: 20 });
+    assert.equal(afterCommit.source, 'last_commit');
+    const afterSet = new Set(afterCommit.files.map((f) => f.relPath));
+    assert.equal(afterSet.size, 2);
+    assert.ok(afterSet.has('src/base.js'));
+    assert.ok(afterSet.has('src/new-file.js'));
+  } finally {
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(nonGit, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,25 @@
+{
+  "hi-gemini-session-sync": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "bash ./bin/run-hook.sh",
+        "timeout": 5
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "bash ./bin/run-hook.sh",
+        "timeout": 5
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "bash ./bin/run-hook.sh",
+        "timeout": 5
+      }
+    ]
+  }
+}

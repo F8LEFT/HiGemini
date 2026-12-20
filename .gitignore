@@ -1,0 +1,8 @@
+# Antigravity Hi Gemini workspace state and harvested specs
+.antigravity/
+
+# Node dependencies
+tools/gemini-bridge/node_modules/
+
+# OS metadata
+.DS_Store

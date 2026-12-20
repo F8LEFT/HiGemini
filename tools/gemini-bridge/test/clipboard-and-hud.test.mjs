@@ -1,0 +1,267 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot } from '../src/clipboard-helper.mjs';
+import { parseHtmlToAst } from '../src/hud-injector.mjs';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const HUD_DIR = path.resolve(__dirname, '../hud');
+
+test('checkNewClipboardImage deduplicates via SHA-256 and forceReadClipboardImage updates hash', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-clip-'));
+  const hashFile = path.join(tmpDir, 'clipboard_hash.txt');
+  try {
+    const imgA = Buffer.from('fake-png-bytes-A');
+    const imgB = Buffer.from('fake-png-bytes-B');
+    const readerA = async () => ({ buffer: imgA, base64: imgA.toString('base64'), mimeType: 'image/png', name: 'a.png' });
+    const readerB = async () => ({ buffer: imgB, base64: imgB.toString('base64'), mimeType: 'image/png', name: 'b.png' });
+    const readerEmpty = async () => null;
+
+    // Empty clipboard
+    const emptyRes = await checkNewClipboardImage(hashFile, readerEmpty);
+    assert.equal(emptyRes.hasImage, false);
+    assert.equal(emptyRes.isNew, false);
+
+    // First image -> new
+    const first = await checkNewClipboardImage(hashFile, readerA);
+    assert.equal(first.hasImage, true);
+    assert.equal(first.isNew, true);
+    assert.equal(first.hash, computeSha256(imgA));
+
+    // Same image -> ignored
+    const dup = await checkNewClipboardImage(hashFile, readerA);
+    assert.equal(dup.hasImage, true);
+    assert.equal(dup.isNew, false);
+    assert.equal(dup.image, null);
+
+    // Force read image B -> updates hash so subsequent auto-check ignores B
+    const forced = await forceReadClipboardImage(hashFile, readerB);
+    assert.equal(forced.hasImage, true);
+    assert.equal(forced.hash, computeSha256(imgB));
+
+    const dupB = await checkNewClipboardImage(hashFile, readerB);
+    assert.equal(dupB.isNew, false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('readClipboardSnapshot is stateless, performs zero disk I/O, and returns full payload', async () => {
+  const empty = await readClipboardSnapshot(async () => null);
+  assert.equal(empty.hasImage, false);
+  assert.equal(empty.hash, '');
+  assert.equal(empty.dataUrl, '');
+  assert.equal(empty.size, 0);
+  assert.equal(empty.image, null);
+
+  const img = Buffer.from('stateless-png-bytes');
+  const snap = await readClipboardSnapshot(async () => ({
+    buffer: img,
+    base64: img.toString('base64'),
+    mimeType: 'image/png',
+    name: 'shot.png',
+  }));
+  assert.equal(snap.hasImage, true);
+  assert.equal(snap.hash, computeSha256(img));
+  assert.equal(snap.mimeType, 'image/png');
+  assert.equal(snap.size, img.length);
+  assert.equal(snap.dataUrl, `data:image/png;base64,${img.toString('base64')}`);
+  assert.ok(snap.image && snap.image.hash === snap.hash && snap.image.dataUrl === snap.dataUrl);
+});
+
+test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all required controls', () => {
+  const html = fs.readFileSync(path.join(HUD_DIR, 'hud.html'), 'utf8');
+  const ast = parseHtmlToAst(html);
+
+  const ids = new Set();
+  const tags = new Set();
+  function walk(node) {
+    if (!node || node.type !== 'element') return;
+    tags.add(node.tag);
+    if (node.attrs?.id) ids.add(node.attrs.id);
+    for (const child of node.children || []) walk(child);
+  }
+  walk(ast);
+
+  assert.ok(!tags.has('script'));
+  for (const requiredId of [
+    'ag-backdrop',
+    'ag-pill-bar',
+    'ag-session-menu-btn',
+    'ag-status-text',
+    'ag-status-text-short',
+    'ag-session-popover',
+    'ag-popover-meta',
+    'ag-bind-btn',
+    'ag-new-chat-btn',
+    'ag-tile-btn',
+    'ag-toggle-drawer-btn',
+    'ag-summarize-toggle',
+    'ag-harvest-btn',
+    'ag-minimize-btn',
+    'ag-orb-btn',
+    'ag-toast',
+    'ag-drawer',
+    'ag-drag-overlay',
+    'ag-intent-pills',
+    'ag-context-inline',
+    'ag-include-context',
+    'ag-turns-stepper',
+    'ag-turns-dec',
+    'ag-turns-val',
+    'ag-turns-inc',
+    'ag-turns-unit',
+    'ag-custom-turns-badge',
+    'ag-custom-turns-text',
+    'ag-density-toggle',
+    'ag-preview-btn',
+    'ag-preview-box',
+    'ag-tp-status',
+    'ag-tp-strip-trivial-btn',
+    'ag-tp-clear-btn',
+    'ag-tp-reset-btn',
+    'ag-tp-close-btn',
+    'ag-tp-list',
+    'ag-mode-hint',
+    'ag-prompt-input',
+    'ag-paste-clip-btn',
+    'ag-file-input',
+    'ag-workspace-btn',
+    'ag-workspace-popover',
+    'ag-git-diff-check',
+    'ag-ws-search',
+    'ag-ws-file-list',
+    'ag-tool-canvas',
+    'ag-tool-research',
+    'ag-thumbs',
+    'ag-image-hint',
+    'ag-collapse-btn',
+    'ag-send-btn',
+    'ag-thumb-preview',
+    'ag-lightbox',
+    'ag-lightbox-img',
+    'ag-lightbox-close',
+  ]) {
+    assert.ok(ids.has(requiredId), `Missing expected HUD element #${requiredId}`);
+  }
+  assert.ok(!ids.has('ag-tp-footer'), '#ag-tp-footer should be merged into #ag-tp-status in header');
+  assert.ok(!/id="ag-file-input"[^>]*accept="image\/\*"/.test(html), '#ag-file-input must not restrict to image/*');
+
+  // Verify #ag-thumb-preview and #ag-lightbox live at .ag-shell root, NOT nested inside #ag-drawer
+  const drawerNode = (ast.children || []).find((n) => n.attrs?.id === 'ag-shell') || ast;
+  const rootChildren = [];
+  function collectChildrenOfShell(node) {
+    if (!node || node.type !== 'element') return;
+    if (node.attrs?.class === 'ag-shell') {
+      rootChildren.push(...(node.children || []));
+      return;
+    }
+    for (const c of node.children || []) collectChildrenOfShell(c);
+  }
+  collectChildrenOfShell(drawerNode);
+  const directShellIds = new Set(rootChildren.map((n) => n.attrs?.id).filter(Boolean));
+  assert.ok(directShellIds.has('ag-thumb-preview'), '#ag-thumb-preview must be a direct child of .ag-shell');
+  assert.ok(directShellIds.has('ag-lightbox'), '#ag-lightbox must be a direct child of .ag-shell');
+
+  const metaIdx = html.indexOf('class="ag-meta-row"');
+  const pickerIdx = html.indexOf('id="ag-preview-box"');
+  const textareaIdx = html.indexOf('id="ag-prompt-input"');
+  assert.ok(metaIdx > 0 && pickerIdx > metaIdx && textareaIdx > pickerIdx, '#ag-preview-box must sit between .ag-meta-row and #ag-prompt-input');
+});
+
+test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, and no DOM offset injection', () => {
+  const jsPath = path.join(HUD_DIR, 'hud.js');
+  const cssPath = path.join(HUD_DIR, 'hud.css');
+  const content = fs.readFileSync(jsPath, 'utf8');
+  const css = fs.readFileSync(cssPath, 'utf8');
+  const codeOnly = content
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\s)\/\/.*$/gm, '');
+  assert.ok(!/\.innerHTML\s*=/.test(codeOnly), 'hud.js must not assign innerHTML');
+  assert.ok(!/\bDOMParser\b/.test(codeOnly), 'hud.js must not use DOMParser');
+  assert.ok(!/padding-top\s*:/.test(codeOnly), 'hud.js must not inject any padding-top into Gemini DOM');
+  assert.ok(codeOnly.includes("host.style.pointerEvents = 'none'"), 'hud.js must set pointerEvents: none on host');
+  assert.ok(codeOnly.includes('classList.remove(OFFSET_BODY_CLASS)'), 'hud.js must clean up legacy offset class');
+  assert.ok(/\.ag-pill-bar\s*\{[^}]*top:\s*58px/.test(css), 'hud.css must place .ag-pill-bar at top: 58px');
+  assert.ok(
+    /\.ag-thumb-preview\s*\{[^}]*position:\s*fixed[^}]*pointer-events:\s*none[^}]*z-index:\s*2147483646/.test(css),
+    'hud.css must style .ag-thumb-preview as fixed pointer-events: none with z-index 2147483646'
+  );
+  assert.ok(
+    /\.ag-lightbox\s*\{[^}]*position:\s*fixed[^}]*z-index:\s*2147483647/.test(css),
+    'hud.css must style .ag-lightbox as fixed with z-index 2147483647'
+  );
+  assert.ok(codeOnly.includes("rpc('readClipboardSnapshot'"), 'hud.js must use readClipboardSnapshot');
+  assert.ok(codeOnly.includes('seenClipboardHashes'), 'hud.js must track seenClipboardHashes');
+  assert.ok(codeOnly.includes('dismissedHashes'), 'hud.js must track dismissedHashes');
+  assert.ok(codeOnly.includes('clearInterval'), 'hud.js must clear clipboard polling interval');
+  assert.ok(codeOnly.includes('visibilitychange'), 'hud.js must react to visibilitychange');
+  assert.ok(codeOnly.includes('openLightbox') && codeOnly.includes('closeLightbox'), 'hud.js must support lightbox open/close');
+  assert.ok(codeOnly.includes('selectedTurnIds'), 'hud.js must support selectedTurnIds');
+  assert.ok(codeOnly.includes('applySelectionSet'), 'hud.js must compute contiguous vs custom turn selection');
+  assert.ok(codeOnly.includes('renderTurnPicker'), 'hud.js must render interactive turn picker rows');
+  assert.ok(codeOnly.includes('syncContextControls'), 'hud.js must sync top-bar 3-state controls');
+  assert.ok(codeOnly.includes('ag-tp-strip-trivial-btn'), 'hud.js must wire strip-trivial button');
+  assert.ok(codeOnly.includes('ag-tp-preview-pill'), 'hud.js must render combined preview pill');
+  assert.ok(codeOnly.includes('ag-tp-tag'), 'hud.js must render left-aligned semantic tags');
+  assert.ok(/\.ag-tp-list\s*\{[^}]*max-height:\s*148px/.test(css), 'hud.css must cap .ag-tp-list max-height at 148px');
+  assert.ok(/\.ag-tp-row\[data-trivial="true"\]:not\(\[data-checked="true"\]\)\s*\{[^}]*opacity:\s*0\.55/.test(css), 'hud.css must dim unchecked trivial rows to 0.55');
+  assert.ok(css.includes('.ag-tp-tag') && css.includes('.ag-tp-preview-pill'), 'hud.css must define .ag-tp-tag and .ag-tp-preview-pill');
+  execFileSync(process.execPath, ['--check', jsPath]);
+});
+
+test('prompts.json defines compactLabel, placeholder, modeHint, and modeDirective for all 4 intent modes', () => {
+  const promptsPath = path.resolve(__dirname, '../config/prompts.json');
+  const prompts = JSON.parse(fs.readFileSync(promptsPath, 'utf8'));
+  assert.equal(prompts.intentModes.length, 4);
+  const directives = new Set();
+  for (const mode of prompts.intentModes) {
+    assert.ok(typeof mode.compactLabel === 'string' && mode.compactLabel.trim().length > 0, `Missing compactLabel for ${mode.id}`);
+    assert.ok(typeof mode.placeholder === 'string' && mode.placeholder.trim().length > 0, `Missing placeholder for ${mode.id}`);
+    assert.ok(typeof mode.modeHint === 'string' && mode.modeHint.trim().length > 0, `Missing modeHint for ${mode.id}`);
+    assert.ok(typeof mode.modeDirective === 'string' && mode.modeDirective.trim().length > 0, `Missing modeDirective for ${mode.id}`);
+    directives.add(mode.modeDirective);
+  }
+  assert.equal(directives.size, 4, 'All 4 intent modes must have distinct modeDirective strings');
+});
+
+test('hud-injector and index strictly isolate target pages without BrowserContext hooks', () => {
+  const injectorSrc = fs.readFileSync(path.resolve(__dirname, '../src/hud-injector.mjs'), 'utf8');
+  const injectorCode = injectorSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\s)\/\/.*$/gm, '');
+  assert.ok(!injectorCode.includes('addInitScript'), 'hud-injector must not call addInitScript');
+  assert.ok(!injectorCode.includes('context.exposeBinding'), 'hud-injector must not call context.exposeBinding');
+  assert.ok(injectorCode.includes('ensureHudBindingOnPage'), 'hud-injector must export ensureHudBindingOnPage');
+  assert.ok(injectorCode.includes('page.exposeBinding'), 'hud-injector must bind strictly per Gemini page');
+
+  const indexSrc = fs.readFileSync(path.resolve(__dirname, '../src/index.mjs'), 'utf8');
+  const indexCode = indexSrc
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .replace(/(^|\s)\/\/.*$/gm, '');
+  assert.ok(!indexCode.includes('attachHudToContext'), 'index.mjs must not use attachHudToContext');
+  assert.ok(!indexCode.includes('addInitScript'), 'index.mjs must not call addInitScript');
+  assert.ok(indexCode.includes('isHostOrInternalPageUrl'), 'index.mjs must filter host/internal pages');
+});
+
+test('hud.js handleSend collapses overlay before RPC and does not set sent label in finally', () => {
+  const jsPath = path.join(HUD_DIR, 'hud.js');
+  const content = fs.readFileSync(jsPath, 'utf8');
+  const handleSendMatch = content.match(/async function handleSend\(\)\s*\{([\s\S]*?)\n  \}\n\n  async function handleHarvest/);
+  assert.ok(handleSendMatch, 'handleSend function not found');
+  const body = handleSendMatch[1];
+
+  const collapseIdx = body.indexOf('setExpanded(false)');
+  const rpcIdx = body.indexOf("rpc('sendPrompt'");
+  assert.ok(collapseIdx > 0 && rpcIdx > collapseIdx, 'setExpanded(false) must run before rpc(sendPrompt)');
+
+  const finallyIdx = body.indexOf('} finally {');
+  assert.ok(finallyIdx > 0, 'finally block missing in handleSend');
+  const finallyBlock = body.slice(finallyIdx);
+  assert.ok(!finallyBlock.includes('已发送'), 'finally block must not unconditionally set 已发送');
+});

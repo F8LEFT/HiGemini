@@ -1,0 +1,775 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import { readActiveSession } from './session-store.mjs';
+import { neutralizeHandoffPrompt, sanitizeContextForWeb } from './context-sanitizer.mjs';
+
+export { readActiveSession };
+
+const SYSTEM_TAG_NAMES = [
+  'ADDITIONAL_METADATA',
+  'USER_SETTINGS_CHANGE',
+  'SYSTEM_MESSAGE',
+  'EPHEMERAL_MESSAGE',
+  'CONTEXT',
+  'ENVIRONMENT_INFO',
+];
+
+const DISCARD_TYPE_PREFIXES = ['TOOL_', 'COMMAND_', 'SYSTEM_', 'HOOK_', 'EPHEMERAL_'];
+const DISCARD_EXACT_TYPES = new Set([
+  'GENERIC',
+  'TOOL_CALL',
+  'TOOL_RESULT',
+  'FUNCTION_CALL',
+  'FUNCTION_RESULT',
+  'ERROR_MESSAGE',
+  'CHECKPOINT',
+]);
+const ASSISTANT_TYPES = new Set(['PLANNER_RESPONSE', 'MODEL_RESPONSE', 'ASSISTANT_RESPONSE']);
+
+const DEFAULT_BUDGETS = {
+  standard: {
+    latestTurnChars: 3500,
+    olderTurnChars: 1500,
+    totalMaxChars: 8000,
+    keepCodeBlocks: false,
+  },
+  deep: {
+    latestTurnChars: 6000,
+    olderTurnChars: 2500,
+    totalMaxChars: 15000,
+    keepCodeBlocks: true,
+  },
+  full: {
+    latestTurnChars: 25000,
+    olderTurnChars: 25000,
+    totalMaxChars: 25000,
+    keepCodeBlocks: true,
+  },
+};
+
+/**
+ * Resolves the effective transcript character budget based on intent mode and density toggle.
+ */
+export function resolveTranscriptBudget(transcriptConfig = {}, options = {}) {
+  const density = String(options.density || 'auto').toLowerCase();
+  const intentModeId = String(options.intentModeId || 'planning').toLowerCase();
+  const budgets = transcriptConfig?.budgets || {};
+  const deepModes = Array.isArray(transcriptConfig?.deepIntentModes)
+    ? transcriptConfig.deepIntentModes
+    : ['architecture', 'debugging'];
+
+  const pick = (name) => ({
+    ...DEFAULT_BUDGETS[name],
+    ...(budgets[name] || {}),
+    tier: name,
+  });
+
+  if (density === 'full') return pick('full');
+  if (density === 'deep') return pick('deep');
+  if (density === 'standard') return pick('standard');
+  return deepModes.includes(intentModeId) ? pick('deep') : pick('standard');
+}
+
+/**
+ * Reads JSONL lines from the end of a file backward in fixed-size chunks.
+ * Yields non-empty line strings from newest to oldest.
+ */
+export function* readLinesReverse(filePath, chunkSize = 65536) {
+  if (!filePath || !fs.existsSync(filePath)) return;
+  const fd = fs.openSync(filePath, 'r');
+  try {
+    const stats = fs.fstatSync(fd);
+    let position = stats.size;
+    let carry = Buffer.alloc(0);
+
+    while (position > 0) {
+      const readSize = Math.min(chunkSize, position);
+      position -= readSize;
+      const buf = Buffer.allocUnsafe(readSize);
+      const bytesRead = fs.readSync(fd, buf, 0, readSize, position);
+      const combined = bytesRead === readSize
+        ? Buffer.concat([buf, carry])
+        : Buffer.concat([buf.subarray(0, bytesRead), carry]);
+
+      let lineEnd = combined.length;
+      for (let i = combined.length - 1; i >= 0; i -= 1) {
+        if (combined[i] === 0x0a /* \n */) {
+          const lineBuf = combined.subarray(i + 1, lineEnd);
+          const line = lineBuf.toString('utf8').replace(/\r$/, '').trim();
+          if (line.length > 0) yield line;
+          lineEnd = i;
+        }
+      }
+      carry = combined.subarray(0, lineEnd);
+    }
+
+    if (carry.length > 0) {
+      const line = carry.toString('utf8').replace(/\r$/, '').trim();
+      if (line.length > 0) yield line;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function extractTextFromUserContent(raw) {
+  if (typeof raw !== 'string') return '';
+  const match = raw.match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/i);
+  if (match) {
+    return match[1].trim();
+  }
+  let cleaned = raw;
+  for (const tag of SYSTEM_TAG_NAMES) {
+    const re = new RegExp(`<${tag}>[\\s\\S]*?<\\/${tag}>`, 'gi');
+    cleaned = cleaned.replace(re, '');
+  }
+  return cleaned.trim();
+}
+
+function extractVisibleTextField(record) {
+  const candidates = [
+    record.response,
+    record.content,
+    record.text,
+    record.assistant_message,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && candidate.trim().length > 0) {
+      return candidate;
+    }
+    if (Array.isArray(candidate)) {
+      const joined = candidate
+        .map((part) => {
+          if (typeof part === 'string') return part;
+          if (part && typeof part === 'object' && part.type === 'text' && typeof part.text === 'string') {
+            return part.text;
+          }
+          return '';
+        })
+        .filter(Boolean)
+        .join('\n');
+      if (joined.trim().length > 0) return joined;
+    }
+  }
+  return '';
+}
+
+/**
+ * Classifies and extracts a single parsed transcript.jsonl record.
+ * Returns { role: 'user' | 'assistant', text: string, stepIndex?, createdAt? } or null.
+ */
+export function parseTranscriptRecord(record) {
+  if (!record || typeof record !== 'object') return null;
+
+  const type = typeof record.type === 'string' ? record.type.toUpperCase() : '';
+  const source = typeof record.source === 'string' ? record.source.toUpperCase() : '';
+  const role = typeof record.role === 'string' ? record.role.toLowerCase() : '';
+
+  if (
+    DISCARD_EXACT_TYPES.has(type) ||
+    DISCARD_TYPE_PREFIXES.some((prefix) => type.startsWith(prefix)) ||
+    record.tool_call_id != null ||
+    record.exit_code != null
+  ) {
+    return null;
+  }
+
+  // User turn
+  if (type === 'USER_INPUT' || source === 'USER_EXPLICIT' || role === 'user') {
+    const raw = extractVisibleTextField(record);
+    const text = extractTextFromUserContent(raw);
+    if (!text) return null;
+    return {
+      role: 'user',
+      text,
+      stepIndex: record.step_index ?? record.stepIndex ?? null,
+      createdAt: record.created_at ?? record.createdAt ?? null,
+    };
+  }
+
+  // Assistant visible response (NEVER extract `thinking` or `tool_calls`)
+  if ((source === 'MODEL' && (ASSISTANT_TYPES.has(type) || !type)) || role === 'assistant') {
+    const raw = extractVisibleTextField(record);
+    const text = raw.trim();
+    if (!text) return null;
+    return {
+      role: 'assistant',
+      text,
+      stepIndex: record.step_index ?? record.stepIndex ?? null,
+      createdAt: record.created_at ?? record.createdAt ?? null,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Strips stack traces, diff blocks, and overly long fenced code blocks so
+ * Gemini receives high signal-to-noise conversation context.
+ * When `options.keepCodeBlocks` is true (deep/full mode), allows larger code snippets.
+ */
+export function sanitizeMessageText(text, options = {}) {
+  if (typeof text !== 'string') return '';
+  const keepCodeBlocks = Boolean(options.keepCodeBlocks);
+  const maxLines = Number.isFinite(options.maxCodeBlockLines) && options.maxCodeBlockLines > 0
+    ? options.maxCodeBlockLines
+    : (keepCodeBlocks ? 40 : 25);
+  const maxChars = Number.isFinite(options.maxCodeBlockChars) && options.maxCodeBlockChars > 0
+    ? options.maxCodeBlockChars
+    : (keepCodeBlocks ? 1600 : 800);
+
+  let out = text.replace(/\r\n/g, '\n');
+
+  // 1. Replace fenced diff blocks and overly long code blocks
+  out = out.replace(/```([a-zA-Z0-9_-]*)\n([\s\S]*?)```/g, (full, lang, body) => {
+    const normalizedLang = (lang || '').toLowerCase();
+    const trimmedBody = body.replace(/\n$/, '');
+    const lines = trimmedBody ? trimmedBody.split('\n') : [];
+    if (normalizedLang === 'diff' || normalizedLang === 'patch') {
+      return '[Diff 已省略]';
+    }
+    if (lines.length > maxLines || body.length > maxChars) {
+      return '[代码片段已省略]';
+    }
+    return full;
+  });
+
+  // 2. Strip raw unified diff hunks outside fences
+  out = out.replace(
+    /(?:^diff --git .*\n(?:.*\n)*?|^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@.*\n(?:[+\- @].*(?:\n|$))+)/gm,
+    '[Diff 已省略]\n'
+  );
+
+  // 3. Strip Python tracebacks
+  out = out.replace(
+    /Traceback \(most recent call last\):\n(?:[ \t]+.*\n)+[^\n]*(?:Error|Exception):[^\n]*/g,
+    '[报错堆栈已省略]'
+  );
+
+  // 4. Strip JS/Java/Go stack trace blocks (>= 2 consecutive stack frame lines)
+  out = out.replace(
+    /(?:^[^\n]*(?:Error|Exception|TypeError|ReferenceError|SyntaxError):[^\n]*\n)?(?:^[ \t]+at\s+[^\n]+\([^\n]+:\d+(?::\d+)?\)\s*(?:\n|$)){2,}/gm,
+    '[报错堆栈已省略]\n'
+  );
+
+  // 5. Collapse excessive blank lines
+  out = out.replace(/\n{3,}/g, '\n\n').trim();
+  return out;
+}
+
+function closeOpenCodeFences(text) {
+  const matches = text.match(/^```/gm);
+  if (matches && matches.length % 2 === 1) {
+    return `${text.trimEnd()}\n\`\`\``;
+  }
+  return text;
+}
+
+function extractOutlineHighlights(lines) {
+  const highlights = [];
+  let inFence = false;
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (/^```/.test(trimmed)) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence) continue;
+    if (/^#{1,6}\s+.+/.test(trimmed)) {
+      highlights.push(trimmed.replace(/^#+\s+/, '').slice(0, 60));
+    } else if (/^[-*]\s+\*\*[^*]{2,40}\*\*/.test(trimmed)) {
+      const m = trimmed.match(/\*\*([^*]{2,40})\*\*/);
+      if (m) highlights.push(m[1]);
+    }
+    if (highlights.length >= 6) break;
+  }
+  return highlights;
+}
+
+/**
+ * Truncates text cleanly on paragraph/line boundaries while preserving Markdown heading outline
+ * and closing any dangling fenced code block.
+ */
+export function truncateMarkdownAware(text, maxChars = 3500) {
+  if (typeof text !== 'string') return '';
+  const clean = text.trim();
+  if (maxChars <= 0 || clean.length <= maxChars) return clean;
+
+  const lines = clean.split('\n');
+  if (lines.length <= 2) {
+    // Fallback for a single huge line: break at whitespace if possible so words/filenames survive
+    const headLen = Math.max(20, Math.floor(maxChars * 0.6));
+    const tailLen = Math.max(10, Math.floor(maxChars * 0.3));
+    const rawHead = clean.slice(0, headLen);
+    const rawTail = clean.slice(clean.length - tailLen);
+    const headBreak = rawHead.lastIndexOf(' ');
+    const tailBreak = rawTail.indexOf(' ');
+    const head = headBreak > headLen * 0.5 ? rawHead.slice(0, headBreak) : rawHead;
+    const tail = tailBreak >= 0 && tailBreak < tailLen * 0.4 ? rawTail.slice(tailBreak + 1) : rawTail;
+    return closeOpenCodeFences(
+      `${head.trimEnd()}\n\n> *(…中间细节略…)*\n\n${tail.trimStart()}`
+    );
+  }
+
+  const headBudget = Math.max(40, Math.floor(maxChars * 0.55));
+  const tailBudget = Math.max(30, Math.floor(maxChars * 0.3));
+
+  const headLines = [];
+  let headChars = 0;
+  let headEnd = 0;
+  while (headEnd < lines.length) {
+    const nextLen = lines[headEnd].length + 1;
+    if (headLines.length > 0 && headChars + nextLen > headBudget) break;
+    headLines.push(lines[headEnd]);
+    headChars += nextLen;
+    headEnd += 1;
+  }
+
+  const tailLines = [];
+  let tailChars = 0;
+  let tailStart = lines.length;
+  while (tailStart > headEnd) {
+    const nextLen = lines[tailStart - 1].length + 1;
+    if (tailLines.length > 0 && tailChars + nextLen > tailBudget) break;
+    tailStart -= 1;
+    tailLines.unshift(lines[tailStart]);
+    tailChars += nextLen;
+  }
+
+  const omittedLines = lines.slice(headEnd, tailStart);
+  if (omittedLines.length === 0) {
+    return closeOpenCodeFences(clean);
+  }
+
+  const highlights = extractOutlineHighlights(omittedLines);
+  const marker = highlights.length > 0
+    ? `> *(…中间细节略，章节要点：${highlights.join(' | ')})*`
+    : '> *(…中间细节略…)*';
+
+  // Ensure code fences inside head part are properly closed before the omission marker
+  const safeHead = closeOpenCodeFences(headLines.join('\n').trimEnd());
+  const tailText = tailLines.join('\n').trimStart();
+  const tailFenceCount = (tailText.match(/^```/gm) || []).length;
+  const safeTail = tailFenceCount % 2 === 1 ? `\`\`\`\n${tailText}` : tailText;
+
+  return closeOpenCodeFences(`${safeHead}\n\n${marker}\n\n${safeTail}`);
+}
+
+/**
+ * Backwards-compatible alias delegating to Markdown-aware truncation.
+ */
+export function truncateHeadTail(text, maxChars = 800) {
+  return truncateMarkdownAware(text, maxChars);
+}
+
+const TRIVIAL_COMMIT_RE = /^(?:请?\s*(?:帮我)?\s*)?(?:确认没问题[，,、\s]*)?(?:那先\s*)?(?:进行\s*)?(?:git\s*)?(?:commit|提交代码|提交吧|推代码|push)(?:\s*吧|\s*一下)?[。！!?.？]*$/i;
+const HANDOFF_TAG_RE = /应用(?:最新定稿)?设计规范|请结合(?:最新定稿的)?设计规范|\/apply-gemini/i;
+const PURE_CONFIRM_RE = /^(?:好|好的|行|可以|确认|继续|是的|对|对的|没问题|ok|okay|yes|y|go|lgtm|开始|开始吧|就这样|采用方案\s*[A-Za-z0-9]+|方案\s*[A-Za-z0-9]+|选\s*[A-Za-z0-9]+|\d+)[。！!.]*$/i;
+const DEBUG_TAG_RE = /报错|失败|bug|异常|排查|卡死|卡顿|不生效|拦截|闪烁|看不到|找不到|出错|崩溃|超时|死等/i;
+const DISCUSS_TAG_RE = /[？?]|怎么|如何|要不要|什么程度|还能怎么|怎样|是不是|为何|为什么|能否|对比|方案/i;
+const BOILERPLATE_TOPIC_RE = /^(?:先提交|提交|验证与运行状态|验证|运行状态|变更统计|总结|Commit|提示|注意)$/i;
+
+/**
+ * Classifies a turn into at most one high-signal semantic tag and whether it is trivial.
+ */
+export function classifyTurnTag(userText) {
+  const clean = String(userText || '').trim();
+  if (!clean) {
+    return { tag: { type: 'confirm', label: '确认' }, isTrivial: true };
+  }
+  if (HANDOFF_TAG_RE.test(clean)) {
+    return { tag: { type: 'handoff', label: '回传' }, isTrivial: false };
+  }
+  if (TRIVIAL_COMMIT_RE.test(clean)) {
+    return { tag: { type: 'commit', label: '提交' }, isTrivial: true };
+  }
+  if (clean.length <= 10 && PURE_CONFIRM_RE.test(clean)) {
+    return { tag: { type: 'confirm', label: '确认' }, isTrivial: true };
+  }
+  if (DEBUG_TAG_RE.test(clean)) {
+    return { tag: { type: 'debug', label: '排错' }, isTrivial: false };
+  }
+  if (DISCUSS_TAG_RE.test(clean)) {
+    return { tag: { type: 'discuss', label: '探讨' }, isTrivial: false };
+  }
+  return { tag: null, isTrivial: false };
+}
+
+function cleanTopicSnippet(raw) {
+  let s = String(raw || '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .replace(/`([^`]*)`/g, '$1')
+    .replace(/\*\*/g, '')
+    .replace(/^(?:模块\s*\d+\s*[:：]|Step\s*\d+\s*[:：]|第\s*\d+\s*[步项]\s*[:：])\s*/i, '')
+    .replace(/[：:。\s]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (s.length > 28) {
+    s = `${s.slice(0, 28)}…`;
+  }
+  return s;
+}
+
+/**
+ * Extracts a concise implementation topic from an assistant reply to a handoff turn,
+ * so multiple `spec-*.md` handoff rows are immediately distinguishable.
+ */
+export function extractHandoffTopic(assistantText, { workspaceRoot = '' } = {}) {
+  const clean = sanitizeContextForWeb(String(assistantText || ''), { workspaceRoot });
+  if (!clean) return '';
+
+  const lines = clean.split('\n');
+  let firstBoldFallback = '';
+
+  for (const line of lines) {
+    const headingMatch = line.match(/^\s*#{1,4}\s+(.+)/);
+    if (headingMatch) {
+      const candidate = cleanTopicSnippet(headingMatch[1]);
+      if (candidate.length >= 4 && !BOILERPLATE_TOPIC_RE.test(candidate)) {
+        return candidate;
+      }
+    }
+    const boldItemMatch = line.match(/^\s*(?:\d+\.|[-*])\s+\*\*(.+?)\*\*/);
+    if (boldItemMatch) {
+      const candidate = cleanTopicSnippet(boldItemMatch[1]);
+      if (candidate.length >= 4) {
+        if (!firstBoldFallback) firstBoldFallback = candidate;
+        if (!BOILERPLATE_TOPIC_RE.test(candidate) && !/^先提交/.test(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  if (firstBoldFallback && !BOILERPLATE_TOPIC_RE.test(firstBoldFallback)) {
+    return firstBoldFallback;
+  }
+
+  const boldMatches = clean.match(/\*\*([^*\n]{4,40})\*\*/g) || [];
+  for (const m of boldMatches) {
+    const candidate = cleanTopicSnippet(m);
+    if (
+      candidate.length >= 4
+      && !BOILERPLATE_TOPIC_RE.test(candidate)
+      && !/开发落地清单|^\d+\/\d+\s*通过/.test(candidate)
+    ) {
+      return candidate;
+    }
+  }
+
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const stripped = trimmed
+      .replace(/^已按\s+.*?【开发落地清单】[^：:\n]*[:：]?\s*/, '')
+      .replace(/^已(?:完成|按).*?(?:修改|落地)[，,：:\s]*/, '');
+    const candidate = cleanTopicSnippet(stripped || trimmed);
+    if (candidate.length >= 4 && !BOILERPLATE_TOPIC_RE.test(candidate)) {
+      return candidate;
+    }
+  }
+
+  return '';
+}
+
+function extractShortSpecLabel(userText) {
+  const shortMatch = String(userText || '').match(/spec-(?:\d{8}-)?(\d{6})\.md/i);
+  if (shortMatch) return `spec-${shortMatch[1]}`;
+  const genericMatch = String(userText || '').match(/(spec-[\w.-]+)\.md/i);
+  return genericMatch ? genericMatch[1] : '';
+}
+
+function extractCommitHash(assistantText) {
+  const s = String(assistantText || '');
+  const m = s.match(/Commit\*?\*?\s*[:：]\s*`?([0-9a-f]{7,10})`?/i)
+    || s.match(/\[(?:main|master|[a-zA-Z0-9._/-]+)\s+([0-9a-f]{7,10})\]/);
+  return m ? m[1] : '';
+}
+
+function buildTurnId(turn, seenIds) {
+  let base = '';
+  if (turn.stepIndex != null && turn.stepIndex !== '') {
+    base = `step-${turn.stepIndex}`;
+  } else {
+    const hash = crypto
+      .createHash('sha256')
+      .update(`${turn.createdAt || ''}|${turn.user || ''}|${turn.assistant || ''}`)
+      .digest('hex')
+      .slice(0, 10);
+    base = `h-${hash}`;
+  }
+  if (!seenIds.has(base)) {
+    seenIds.add(base);
+    return base;
+  }
+  let suffix = 2;
+  while (seenIds.has(`${base}-${suffix}`)) suffix += 1;
+  const unique = `${base}-${suffix}`;
+  seenIds.add(unique);
+  return unique;
+}
+
+function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 65536, keepCodeBlocks = false } = {}) {
+  const targetUsers = Math.max(0, Math.floor(Number(scanLimit) || 0));
+  if (targetUsers === 0 || !transcriptPath || !fs.existsSync(transcriptPath)) {
+    return [];
+  }
+
+  const collectedReversed = [];
+  let userCount = 0;
+
+  for (const line of readLinesReverse(transcriptPath, chunkSize)) {
+    let record;
+    try {
+      record = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    const parsed = parseTranscriptRecord(record);
+    if (!parsed) continue;
+    const rawText = parsed.role === 'user' ? neutralizeHandoffPrompt(parsed.text) : parsed.text;
+    const sanitized = sanitizeMessageText(rawText, { keepCodeBlocks });
+    if (!sanitized) continue;
+
+    collectedReversed.push({
+      role: parsed.role,
+      text: sanitized,
+      stepIndex: parsed.stepIndex,
+      createdAt: parsed.createdAt,
+    });
+
+    if (parsed.role === 'user') {
+      userCount += 1;
+      if (userCount >= targetUsers) break;
+    }
+  }
+
+  const messages = collectedReversed.reverse();
+  const turns = [];
+  let current = null;
+
+  for (const msg of messages) {
+    if (msg.role === 'user') {
+      if (current) turns.push(current);
+      current = {
+        user: msg.text,
+        assistant: '',
+        stepIndex: msg.stepIndex,
+        createdAt: msg.createdAt,
+      };
+    } else if (msg.role === 'assistant') {
+      if (!current) {
+        current = {
+          user: '',
+          assistant: msg.text,
+          stepIndex: msg.stepIndex,
+          createdAt: msg.createdAt,
+        };
+      } else {
+        current.assistant = current.assistant
+          ? `${current.assistant}\n\n${msg.text}`
+          : msg.text;
+      }
+    }
+  }
+  if (current) turns.push(current);
+
+  const sliced = turns.slice(-targetUsers);
+  const seenIds = new Set();
+  return sliced.map((turn) => ({
+    ...turn,
+    id: buildTurnId(turn, seenIds),
+  }));
+}
+
+function resolveEffectiveBudget(options = {}) {
+  return options.budget
+    ? options.budget
+    : (options.transcriptConfig || options.density || options.intentModeId)
+      ? resolveTranscriptBudget(options.transcriptConfig, {
+          intentModeId: options.intentModeId,
+          density: options.density,
+        })
+      : {
+          latestTurnChars: options.maxCharsPerMessage ?? DEFAULT_BUDGETS.standard.latestTurnChars,
+          olderTurnChars: options.maxCharsPerMessage ?? DEFAULT_BUDGETS.standard.olderTurnChars,
+          totalMaxChars: DEFAULT_BUDGETS.standard.totalMaxChars,
+          keepCodeBlocks: false,
+        };
+}
+
+/**
+ * Extracts recent pure dialogue turns ({ id, user, assistant }) from a transcript JSONL file.
+ * Supports optional `options.selectedTurnIds` to pick non-contiguous turns while preserving
+ * chronological order. Applies recency-weighted budgets and totalMaxChars cap.
+ */
+export function readRecentTurns(transcriptPath, count = 3, options = {}) {
+  const hasSelectedIds = Array.isArray(options.selectedTurnIds);
+  if (hasSelectedIds && options.selectedTurnIds.length === 0) {
+    return [];
+  }
+  const maxTurns = Math.max(0, Math.floor(Number(count) || 0));
+  if (!hasSelectedIds && maxTurns === 0) {
+    return [];
+  }
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+    return [];
+  }
+
+  const chunkSize = options.chunkSize ?? 65536;
+  const resolvedBudget = resolveEffectiveBudget(options);
+  const scanLimit = hasSelectedIds
+    ? Math.max(20, maxTurns, options.selectedTurnIds.length * 2)
+    : maxTurns;
+
+  const chronological = extractChronologicalTurns(transcriptPath, scanLimit, {
+    chunkSize,
+    keepCodeBlocks: resolvedBudget.keepCodeBlocks,
+  });
+
+  const selectedSet = hasSelectedIds ? new Set(options.selectedTurnIds) : null;
+  const sliced = selectedSet
+    ? chronological.filter((t) => selectedSet.has(t.id))
+    : chronological.slice(-maxTurns);
+
+  if (sliced.length === 0) return [];
+
+  // Apply recency-weighted per-turn truncation
+  const weighted = sliced.map((turn, idx) => {
+    const isLatest = idx === sliced.length - 1;
+    const turnBudget = isLatest ? resolvedBudget.latestTurnChars : resolvedBudget.olderTurnChars;
+    return {
+      ...turn,
+      user: turn.user ? truncateMarkdownAware(turn.user, turnBudget) : '',
+      assistant: turn.assistant ? truncateMarkdownAware(turn.assistant, turnBudget) : '',
+    };
+  });
+
+  // Enforce total character cap across all turns (drop oldest first if still above budget)
+  const totalCap = resolvedBudget.totalMaxChars ?? DEFAULT_BUDGETS.standard.totalMaxChars;
+  let totalChars = weighted.reduce((sum, t) => sum + t.user.length + t.assistant.length, 0);
+  while (weighted.length > 1 && totalChars > totalCap) {
+    const dropped = weighted.shift();
+    totalChars -= dropped.user.length + dropped.assistant.length;
+  }
+  if (weighted.length === 1 && totalChars > totalCap) {
+    const only = weighted[0];
+    const half = Math.max(100, Math.floor(totalCap * 0.5));
+    if (only.user.length > half && only.assistant.length > half) {
+      only.user = truncateMarkdownAware(only.user, half);
+      only.assistant = truncateMarkdownAware(only.assistant, totalCap - only.user.length);
+    } else if (only.assistant.length > only.user.length) {
+      only.assistant = truncateMarkdownAware(only.assistant, Math.max(100, totalCap - only.user.length));
+    } else {
+      only.user = truncateMarkdownAware(only.user, Math.max(100, totalCap - only.assistant.length));
+    }
+  }
+
+  return weighted;
+}
+
+/**
+ * Lists recent candidate turns (newest-first) for the HUD selectable summary picker.
+ */
+export function listRecentTurnCandidates(transcriptPath, options = {}) {
+  const maxCandidates = Math.max(1, Math.min(30, Math.floor(Number(options.maxCandidates ?? 10) || 10)));
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) {
+    return [];
+  }
+
+  const chunkSize = options.chunkSize ?? 65536;
+  const workspaceRoot = options.workspaceRoot || '';
+  const resolvedBudget = resolveEffectiveBudget(options);
+  const turns = extractChronologicalTurns(transcriptPath, maxCandidates, {
+    chunkSize,
+    keepCodeBlocks: resolvedBudget.keepCodeBlocks,
+  });
+
+  const candidates = turns.map((turn, idx) => {
+    const isLatest = idx === turns.length - 1;
+    const turnBudget = isLatest ? resolvedBudget.latestTurnChars : resolvedBudget.olderTurnChars;
+    const truncatedTurn = {
+      ...turn,
+      user: turn.user ? truncateMarkdownAware(turn.user, turnBudget) : '',
+      assistant: turn.assistant ? truncateMarkdownAware(turn.assistant, turnBudget) : '',
+    };
+    const sanitizedFullText = formatTurnsForPrompt([truncatedTurn], { workspaceRoot });
+
+    const { tag, isTrivial } = classifyTurnTag(turn.user);
+    const cleanTitleRaw = sanitizeContextForWeb(neutralizeHandoffPrompt(turn.user || ''), { workspaceRoot })
+      .replace(/^[#>*\-\s]+/, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+
+    let userTitle = '';
+    if (tag && tag.type === 'handoff') {
+      const topic = extractHandoffTopic(turn.assistant, { workspaceRoot });
+      const shortSpec = extractShortSpecLabel(turn.user);
+      if (topic) {
+        userTitle = shortSpec ? `${topic} · ${shortSpec}` : topic;
+      } else {
+        userTitle = cleanTitleRaw || '应用设计规范并执行落地清单';
+      }
+    } else if (tag && tag.type === 'commit') {
+      const hash = extractCommitHash(turn.assistant);
+      if (hash && !cleanTitleRaw.includes(hash)) {
+        userTitle = `${cleanTitleRaw || '提交代码'} (${hash})`;
+      } else {
+        userTitle = cleanTitleRaw || '提交代码';
+      }
+    } else {
+      userTitle = cleanTitleRaw
+        ? (cleanTitleRaw.length > 72 ? `${cleanTitleRaw.slice(0, 71)}…` : cleanTitleRaw)
+        : '（无用户输入）';
+    }
+
+    const cleanPreviewRaw = sanitizeContextForWeb(turn.assistant || '', { workspaceRoot })
+      .replace(/\s+/g, ' ')
+      .trim();
+    const previewSnippet = cleanPreviewRaw.length > 120
+      ? `${cleanPreviewRaw.slice(0, 119)}…`
+      : cleanPreviewRaw;
+
+    return {
+      id: turn.id,
+      turnNumber: idx + 1,
+      isLatest,
+      tag,
+      userTitle,
+      previewSnippet,
+      sanitizedFullText,
+      charCount: sanitizedFullText.length,
+      isTrivial,
+    };
+  });
+
+  return candidates.reverse();
+}
+
+function toBlockquoteField(label, text) {
+  const lines = String(text || '').split('\n');
+  if (lines.length === 0) return '';
+  const first = `> - **${label}**：${lines[0]}`;
+  if (lines.length === 1) return first;
+  const rest = lines.slice(1).map((line) => (line.trim() ? `>   ${line}` : '>'));
+  return [first, ...rest].join('\n');
+}
+
+/**
+ * Formats extracted turns as sanitized, neutral Markdown development notes
+ * (no XML tags, no dialogue roleplay headers, zero-width chars & local URIs scrubbed).
+ */
+export function formatTurnsForPrompt(turns, options = {}) {
+  if (!Array.isArray(turns) || turns.length === 0) return '';
+  const sanitizeOpts = { workspaceRoot: options.workspaceRoot || '' };
+  return turns
+    .map((turn, idx) => {
+      const parts = [`> **记录 ${idx + 1}**`];
+      const userClean = turn.user ? sanitizeContextForWeb(neutralizeHandoffPrompt(turn.user), sanitizeOpts) : '';
+      const assistantClean = turn.assistant ? sanitizeContextForWeb(turn.assistant, sanitizeOpts) : '';
+      if (userClean) parts.push(toBlockquoteField('背景诉求', userClean));
+      if (assistantClean) parts.push(toBlockquoteField('阶段结论', assistantClean));
+      return parts.join('\n');
+    })
+    .join('\n\n');
+}

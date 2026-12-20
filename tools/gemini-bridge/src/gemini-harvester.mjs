@@ -1,0 +1,653 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { createRequire } from 'node:module';
+import TurndownService from 'turndown';
+import { sendToGemini } from './gemini-sender.mjs';
+
+const require = createRequire(import.meta.url);
+const turndownPluginGfm = require('turndown-plugin-gfm');
+
+function createTurndownService() {
+  const td = new TurndownService({
+    headingStyle: 'atx',
+    codeBlockStyle: 'fenced',
+    bulletListMarker: '-',
+    emDelimiter: '*',
+    strongDelimiter: '**',
+    hr: '---',
+  });
+
+  if (turndownPluginGfm && typeof turndownPluginGfm.gfm === 'function') {
+    td.use(turndownPluginGfm.gfm);
+  }
+
+  // Preserve Gemini fenced code blocks with language identifiers
+  td.addRule('geminiCodeBlock', {
+    filter: (node) => {
+      return (
+        node.nodeName === 'PRE' &&
+        node.querySelector &&
+        node.querySelector('code')
+      );
+    },
+    replacement: (content, node) => {
+      const codeEl = node.querySelector('code');
+      const rawCode = codeEl.textContent || '';
+      let lang = '';
+      const cls = `${codeEl.getAttribute('class') || ''} ${node.getAttribute('class') || ''}`;
+      const match = cls.match(/language-([a-zA-Z0-9_+#-]+)/i);
+      if (match) {
+        lang = match[1].toLowerCase();
+      } else if (node.getAttribute('data-lang')) {
+        lang = node.getAttribute('data-lang');
+      } else if (codeEl.getAttribute('data-lang')) {
+        lang = codeEl.getAttribute('data-lang');
+      }
+      const trimmed = rawCode.replace(/\n$/, '');
+      const fence = trimmed.includes('```') ? '````' : '```';
+      return `\n\n${fence}${lang}\n${trimmed}\n${fence}\n\n`;
+    },
+  });
+
+  // Preserve inline bridge asset images cleanly
+  td.addRule('bridgeLocalAsset', {
+    filter: 'img',
+    replacement: (_, node) => {
+      const src = node.getAttribute('src') || '';
+      const alt = (node.getAttribute('alt') || '设计图').replace(/[\[\]]/g, '');
+      if (!src) return '';
+      return `\n\n![${alt}](${src})\n\n`;
+    },
+  });
+
+  return td;
+}
+
+/**
+ * Converts clean HTML snippet to GFM Markdown (tables, fenced code blocks, headings, images).
+ */
+export function htmlToGfmMarkdown(html) {
+  const td = createTurndownService();
+  return td.turndown(String(html || '')).replace(/\n{3,}/g, '\n\n').trim() + '\n';
+}
+
+export function formatSpecTimestamp(date = new Date()) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return [
+    date.getFullYear(),
+    pad(date.getMonth() + 1),
+    pad(date.getDate()),
+    '-',
+    pad(date.getHours()),
+    pad(date.getMinutes()),
+    pad(date.getSeconds()),
+  ].join('');
+}
+
+async function getResponseSnapshot(page, selectors) {
+  const modelSelectors = selectors.gemini?.modelResponse || ['model-response'];
+  const contentSelectors = selectors.gemini?.responseContent || ['.markdown'];
+  const stopSelectors = selectors.gemini?.stopButton || [];
+  const sendSelectors = selectors.gemini?.sendButton || [];
+
+  return page.evaluate(
+    ({ mSels, cSels, stopSels, sendSels }) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 0 || rect.height > 0;
+      };
+
+      const isGenerating = stopSels.some((sel) => {
+        try {
+          return Array.from(document.querySelectorAll(sel)).some(isVisible);
+        } catch {
+          return false;
+        }
+      });
+
+      const sendReady = sendSels.some((sel) => {
+        try {
+          return Array.from(document.querySelectorAll(sel)).some(
+            (el) => isVisible(el) && !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+          );
+        } catch {
+          return false;
+        }
+      });
+
+      let responses = [];
+      for (const sel of mSels) {
+        try {
+          const found = document.querySelectorAll(sel);
+          if (found.length > 0) {
+            responses = Array.from(found);
+            break;
+          }
+        } catch {}
+      }
+
+      if (responses.length === 0) {
+        return { count: 0, textLen: 0, imgCount: 0, imagesReady: true, isGenerating, sendReady };
+      }
+
+      const last = responses[responses.length - 1];
+      let contentEl = last;
+      for (const sel of cSels) {
+        try {
+          const found = last.querySelector(sel);
+          if (found) {
+            contentEl = found;
+            break;
+          }
+        } catch {}
+      }
+
+      const imgs = Array.from(contentEl.querySelectorAll('img'));
+      const imagesReady = imgs.every((img) => img.complete && img.naturalWidth > 0);
+      return {
+        count: responses.length,
+        textLen: (contentEl.innerText || '').length,
+        imgCount: imgs.length,
+        imagesReady,
+        isGenerating,
+        sendReady,
+      };
+    },
+    { mSels: modelSelectors, cSels: contentSelectors, stopSels: stopSelectors, sendSels: sendSelectors }
+  );
+}
+
+/**
+ * Waits until Gemini finishes streaming and the last response text & images stay stable.
+ */
+export async function waitForStreamSettled(page, selectors, harvesterConfig = {}, options = {}) {
+  const stableMs = harvesterConfig.streamStableMs ?? 1500;
+  const pollMs = harvesterConfig.streamPollIntervalMs ?? 300;
+  const maxWaitMs = harvesterConfig.streamMaxWaitMs ?? 300000;
+  const minResponseCount = options.minResponseCount ?? 1;
+
+  const deadline = Date.now() + maxWaitMs;
+  let lastSig = '';
+  let stableSince = 0;
+
+  while (Date.now() < deadline) {
+    const snap = await getResponseSnapshot(page, selectors);
+    const ready =
+      snap.count >= minResponseCount &&
+      snap.textLen > 0 &&
+      !snap.isGenerating &&
+      snap.imagesReady;
+
+    const sig = `${snap.count}:${snap.textLen}:${snap.imgCount}:${snap.imagesReady}`;
+    if (ready && sig === lastSig) {
+      if (stableSince === 0) stableSince = Date.now();
+      if (Date.now() - stableSince >= stableMs) {
+        return snap;
+      }
+    } else {
+      lastSig = sig;
+      stableSince = ready ? Date.now() : 0;
+    }
+
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+
+  throw new Error('等待 Gemini 回复完成超时，请确认回复已生成完毕后重试');
+}
+
+/**
+ * Extracts the latest model response: lossless full-res PNGs, SVGs (+ PNG copies), and cleaned HTML.
+ */
+async function extractLastResponseFromDom(page, selectors, minDim = 64, timestamp = Date.now()) {
+  const modelSelectors = selectors.gemini?.modelResponse || ['model-response'];
+  const contentSelectors = selectors.gemini?.responseContent || ['.markdown'];
+  const noiseSelectors = selectors.gemini?.responseNoise || [];
+
+  return page.evaluate(
+    async ({ mSels, cSels, nSels, minDimension, ts }) => {
+      let responses = [];
+      for (const sel of mSels) {
+        try {
+          const found = document.querySelectorAll(sel);
+          if (found.length > 0) {
+            responses = Array.from(found);
+            break;
+          }
+        } catch {}
+      }
+      if (responses.length === 0) {
+        return { error: '未找到任何 Gemini 模型回复节点，请先在网页端产生至少一条回复' };
+      }
+
+      const last = responses[responses.length - 1];
+      let contentEl = last;
+      for (const sel of cSels) {
+        try {
+          const found = last.querySelector(sel);
+          if (found) {
+            contentEl = found;
+            break;
+          }
+        } catch {}
+      }
+
+      function arrayBufferToBase64(buffer) {
+        const bytes = new Uint8Array(buffer);
+        const chunk = 0x8000;
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += chunk) {
+          binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+        }
+        return btoa(binary);
+      }
+
+      async function extractImgData(img) {
+        const src = img.currentSrc || img.src || '';
+        const width = img.naturalWidth || 0;
+        const height = img.naturalHeight || 0;
+        if (!src || width < minDimension || height < minDimension) return null;
+
+        // 1. Prefer raw fetch for lossless original bytes
+        try {
+          const resp = await fetch(src, { credentials: 'include' });
+          if (resp.ok) {
+            const contentType = resp.headers.get('content-type') || 'image/png';
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength > 0) {
+              let ext = 'png';
+              if (/jpe?g/i.test(contentType)) ext = 'jpg';
+              else if (/webp/i.test(contentType)) ext = 'webp';
+              else if (/gif/i.test(contentType)) ext = 'gif';
+              return {
+                base64: arrayBufferToBase64(buf),
+                ext,
+                width,
+                height,
+                alt: img.alt || '设计图',
+              };
+            }
+          }
+        } catch {
+          // Fall through to offscreen canvas
+        }
+
+        // 2. Fallback: full naturalWidth x naturalHeight offscreen canvas
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = width;
+          canvas.height = height;
+          const ctx = canvas.getContext('2d');
+          ctx.drawImage(img, 0, 0, width, height);
+          const dataUrl = canvas.toDataURL('image/png');
+          const comma = dataUrl.indexOf(',');
+          return {
+            base64: comma >= 0 ? dataUrl.slice(comma + 1) : '',
+            ext: 'png',
+            width,
+            height,
+            alt: img.alt || '设计图',
+          };
+        } catch {
+          return null;
+        }
+      }
+
+      async function rasterizeSvgToPng(svgText, width, height) {
+        try {
+          const scale = 2;
+          const w = Math.max(200, Math.round(width || 800));
+          const h = Math.max(120, Math.round(height || 500));
+          const blob = new Blob([svgText], { type: 'image/svg+xml;charset=utf-8' });
+          const blobUrl = URL.createObjectURL(blob);
+          try {
+            const img = new Image();
+            await new Promise((resolve, reject) => {
+              img.onload = resolve;
+              img.onerror = reject;
+              img.src = blobUrl;
+            });
+            const canvas = document.createElement('canvas');
+            canvas.width = w * scale;
+            canvas.height = h * scale;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#ffffff';
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+            const dataUrl = canvas.toDataURL('image/png');
+            const comma = dataUrl.indexOf(',');
+            return comma >= 0 ? dataUrl.slice(comma + 1) : '';
+          } finally {
+            URL.revokeObjectURL(blobUrl);
+          }
+        } catch {
+          return '';
+        }
+      }
+
+      // Clone content DOM to strip UI noise and annotate media placeholders safely
+      const clone = contentEl.cloneNode(true);
+      const liveImgs = Array.from(contentEl.querySelectorAll('img'));
+      const cloneImgs = Array.from(clone.querySelectorAll('img'));
+      const liveSvgs = Array.from(contentEl.querySelectorAll('svg'));
+      const cloneSvgs = Array.from(clone.querySelectorAll('svg'));
+
+      // Annotate Gemini <code-block> language onto nested <pre>/<code> before stripping decoration
+      Array.from(clone.querySelectorAll('code-block')).forEach((cb) => {
+        const header = cb.querySelector('.code-block-decoration span, .code-block-decoration, [class*="lang"]');
+        const lang = header ? (header.textContent || '').trim().split(/\s+/)[0] : '';
+        const pre = cb.querySelector('pre');
+        const code = cb.querySelector('code');
+        if (lang && /^[a-zA-Z0-9_+#-]+$/.test(lang)) {
+          if (pre) pre.setAttribute('data-lang', lang.toLowerCase());
+          if (code && !/language-/i.test(code.className || '')) {
+            code.setAttribute('data-lang', lang.toLowerCase());
+          }
+        }
+      });
+
+      const assets = [];
+      let assetIdx = 0;
+
+      // Mark and extract bitmaps
+      for (let i = 0; i < liveImgs.length && i < cloneImgs.length; i += 1) {
+        const liveImg = liveImgs[i];
+        const cloneImg = cloneImgs[i];
+        const insideNoise = nSels.some((sel) => {
+          try { return Boolean(liveImg.closest(sel)); } catch { return false; }
+        });
+        if (insideNoise) {
+          cloneImg.remove();
+          continue;
+        }
+        const extracted = await extractImgData(liveImg);
+        if (!extracted || !extracted.base64) {
+          if ((liveImg.naturalWidth || 0) < minDimension || (liveImg.naturalHeight || 0) < minDimension) {
+            cloneImg.remove();
+          }
+          continue;
+        }
+        assetIdx += 1;
+        const filename = `turn-${ts}-${assetIdx}.${extracted.ext}`;
+        assets.push({
+          type: 'image',
+          filename,
+          base64: extracted.base64,
+          width: extracted.width,
+          height: extracted.height,
+        });
+        cloneImg.setAttribute('src', `./assets/${filename}`);
+        cloneImg.setAttribute('alt', extracted.alt || `设计图 ${assetIdx}`);
+      }
+
+      // Mark and extract large SVGs (diagrams / Mermaid)
+      for (let i = 0; i < liveSvgs.length && i < cloneSvgs.length; i += 1) {
+        const liveSvg = liveSvgs[i];
+        const cloneSvg = cloneSvgs[i];
+        const insideNoise = nSels.some((sel) => {
+          try { return Boolean(liveSvg.closest(sel)); } catch { return false; }
+        });
+        if (insideNoise) {
+          cloneSvg.remove();
+          continue;
+        }
+        const rect = liveSvg.getBoundingClientRect();
+        const width = Math.round(rect.width || Number(liveSvg.getAttribute('width')) || 0);
+        const height = Math.round(rect.height || Number(liveSvg.getAttribute('height')) || 0);
+        if (width < minDimension || height < minDimension) {
+          cloneSvg.remove();
+          continue;
+        }
+
+        const svgClone = liveSvg.cloneNode(true);
+        if (!svgClone.getAttribute('xmlns')) {
+          svgClone.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+        }
+        if (!svgClone.getAttribute('width')) svgClone.setAttribute('width', String(width));
+        if (!svgClone.getAttribute('height')) svgClone.setAttribute('height', String(height));
+        const serializer = new XMLSerializer();
+        const svgText = serializer.serializeToString(svgClone);
+
+        assetIdx += 1;
+        const svgFilename = `turn-${ts}-${assetIdx}.svg`;
+        const pngFilename = `turn-${ts}-${assetIdx}.png`;
+        const pngBase64 = await rasterizeSvgToPng(svgText, width, height);
+
+        assets.push({
+          type: 'svg',
+          filename: svgFilename,
+          svgText,
+          pngFilename: pngBase64 ? pngFilename : '',
+          pngBase64,
+          width,
+          height,
+        });
+
+        const imgReplacement = document.createElement('img');
+        imgReplacement.setAttribute('src', `./assets/${pngBase64 ? pngFilename : svgFilename}`);
+        imgReplacement.setAttribute('alt', `架构图 ${assetIdx}`);
+        cloneSvg.replaceWith(imgReplacement);
+      }
+
+      // Strip UI noise elements
+      for (const sel of nSels) {
+        try {
+          clone.querySelectorAll(sel).forEach((el) => el.remove());
+        } catch {}
+      }
+
+      return {
+        html: clone.innerHTML,
+        assets,
+      };
+    },
+    { mSels: modelSelectors, cSels: contentSelectors, nSels: noiseSelectors, minDimension: minDim, ts: timestamp }
+  );
+}
+
+async function extractCanvasFromDom(page, selectors) {
+  const panelSels = selectors.gemini?.canvasPanel || [];
+  const contentSels = selectors.gemini?.canvasContent || [];
+  const titleSels = selectors.gemini?.canvasTitle || [];
+  if (panelSels.length === 0) return null;
+
+  return page.evaluate(
+    ({ pSels, cSels, tSels }) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const st = getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 120 && r.height > 120;
+      };
+
+      let panel = null;
+      for (const sel of pSels) {
+        try {
+          const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
+          if (found) { panel = found; break; }
+        } catch {}
+      }
+      if (!panel) return null;
+
+      let title = '';
+      for (const sel of tSels) {
+        try {
+          const el = panel.querySelector(sel) || document.querySelector(sel);
+          if (el) {
+            title = (el.value !== undefined ? el.value : el.textContent || '').trim();
+            if (title) break;
+          }
+        } catch {}
+      }
+
+      let contentEl = null;
+      for (const sel of cSels) {
+        try {
+          const el = panel.querySelector(sel);
+          if (el && (el.innerText || el.value || '').trim().length > 0) {
+            contentEl = el;
+            break;
+          }
+        } catch {}
+      }
+      if (!contentEl) return null;
+
+      const isCode = /code-immersive|cm-content|pre/i.test(`${panel.tagName} ${contentEl.tagName} ${contentEl.className}`);
+      const rawText = (contentEl.value !== undefined ? contentEl.value : contentEl.innerText || '').trim();
+      const rawHtml = contentEl.innerHTML || '';
+      if (!rawText) return null;
+
+      // Infer extension from title or content
+      let ext = isCode ? 'txt' : 'md';
+      const extMatch = title.match(/\.([a-zA-Z0-9]{1,8})$/);
+      if (extMatch) {
+        ext = extMatch[1].toLowerCase();
+      } else if (isCode) {
+        if (/<!DOCTYPE html|<html/i.test(rawText)) ext = 'html';
+        else if (/^export\s+|import\s+.*from\s+['"]react/m.test(rawText)) ext = 'tsx';
+        else if (/^const\s+|^function\s+|^import\s+/m.test(rawText)) ext = 'js';
+        else if (/^\s*[.#a-zA-Z][^{]*\{[^}]*:/m.test(rawText)) ext = 'css';
+      }
+
+      return { title, isCode, ext, rawText, rawHtml };
+    },
+    { pSels: panelSels, cSels: contentSels, tSels: titleSels }
+  ).catch(() => null);
+}
+
+/**
+ * Saves harvested assets, Markdown spec files, and optional Canvas artifact to disk.
+ * Exported for unit testing without Playwright.
+ */
+export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new Date(), canvasArtifact = null) {
+  const assetsDir = path.join(specsDir, 'assets');
+  fs.mkdirSync(assetsDir, { recursive: true });
+
+  const writtenAssetNames = [];
+  const handoffAssetNames = [];
+
+  for (const asset of assets) {
+    if (asset.type === 'image' && asset.base64) {
+      const target = path.join(assetsDir, asset.filename);
+      fs.writeFileSync(target, Buffer.from(asset.base64, 'base64'));
+      writtenAssetNames.push(asset.filename);
+      handoffAssetNames.push(asset.filename);
+    } else if (asset.type === 'svg' && asset.svgText) {
+      const svgTarget = path.join(assetsDir, asset.filename);
+      fs.writeFileSync(svgTarget, asset.svgText, 'utf8');
+      writtenAssetNames.push(asset.filename);
+      if (asset.pngFilename && asset.pngBase64) {
+        const pngTarget = path.join(assetsDir, asset.pngFilename);
+        fs.writeFileSync(pngTarget, Buffer.from(asset.pngBase64, 'base64'));
+        writtenAssetNames.push(asset.pngFilename);
+        handoffAssetNames.push(asset.pngFilename);
+      } else {
+        handoffAssetNames.push(asset.filename);
+      }
+    }
+  }
+
+  const stamp = formatSpecTimestamp(now);
+  const specFilename = `spec-${stamp}.md`;
+  const specPath = path.join(specsDir, specFilename);
+  const latestSpecPath = path.join(specsDir, 'latest-spec.md');
+
+  fs.writeFileSync(specPath, markdown, 'utf8');
+  fs.writeFileSync(latestSpecPath, markdown, 'utf8');
+
+  let canvasInfo = {};
+  if (canvasArtifact && typeof canvasArtifact.content === 'string' && canvasArtifact.content.trim().length > 0) {
+    const ext = String(canvasArtifact.ext || 'md').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'md';
+    const canvasFilename = `canvas-${stamp}.${ext}`;
+    const canvasPath = path.join(specsDir, canvasFilename);
+    const latestCanvasPath = path.join(specsDir, `latest-canvas.${ext}`);
+    fs.writeFileSync(canvasPath, canvasArtifact.content, 'utf8');
+    fs.writeFileSync(latestCanvasPath, canvasArtifact.content, 'utf8');
+    canvasInfo = {
+      canvasFilename,
+      canvasPath,
+      canvasRelPath: `.antigravity/specs/${canvasFilename}`,
+      canvasTitle: canvasArtifact.title || '',
+    };
+  }
+
+  return {
+    specFilename,
+    specPath,
+    latestSpecPath,
+    writtenAssetNames,
+    handoffAssetNames,
+    specRelPath: `.antigravity/specs/${specFilename}`,
+    assetRelPaths: handoffAssetNames.map((n) => `.antigravity/specs/assets/${n}`),
+    ...canvasInfo,
+  };
+}
+
+/**
+ * Full right -> left harvest flow: optional summarize turn -> stream settled check ->
+ * lossless image/SVG + optional Canvas panel extraction -> GFM Markdown -> disk persistence.
+ */
+export async function harvestLatestResponse(page, options, deps) {
+  const { workspaceRoot, config, selectors, promptsConfig, activeSession, onStateChanged, onProgress } = deps;
+  const emitProgress = (msg) => {
+    if (typeof onProgress === 'function') onProgress(msg);
+  };
+  const summarizeFirst = Boolean(options?.summarizeFirst);
+  const specsDir = path.join(workspaceRoot, '.antigravity', 'specs');
+
+  let minResponseCount = 1;
+  if (summarizeFirst) {
+    emitProgress('⏳ 正在发送多轮汇总指令...');
+    const beforeSnap = await getResponseSnapshot(page, selectors);
+    minResponseCount = beforeSnap.count + 1;
+    await sendToGemini(
+      page,
+      { images: [] },
+      {
+        workspaceRoot,
+        config,
+        selectors,
+        promptsConfig,
+        activeSession,
+        onStateChanged,
+        rawTextOverride: promptsConfig.summarizeTemplate,
+        skipSessionRouting: true,
+        syncGlobal: Boolean(deps.syncGlobal),
+      }
+    );
+  }
+
+  emitProgress(summarizeFirst ? '⏳ 正在等待汇总完成...' : '⏳ 正在等待 Gemini 输出完成...');
+  await waitForStreamSettled(page, selectors, config.harvester, { minResponseCount });
+
+  emitProgress('📦 正在无损提取原图、Canvas 与规范...');
+  const minDim = config.harvester?.minImageDimensionPx ?? 64;
+  const extracted = await extractLastResponseFromDom(page, selectors, minDim, Date.now());
+  if (extracted?.error) {
+    throw new Error(extracted.error);
+  }
+
+  const rawCanvas = await extractCanvasFromDom(page, selectors);
+  const canvasArtifact = rawCanvas
+    ? {
+        title: rawCanvas.title,
+        ext: rawCanvas.ext,
+        content: rawCanvas.isCode ? rawCanvas.rawText : htmlToGfmMarkdown(rawCanvas.rawHtml || rawCanvas.rawText),
+      }
+    : null;
+
+  const markdown = htmlToGfmMarkdown(extracted.html);
+  const saved = writeHarvestArtifacts(specsDir, markdown, extracted.assets, new Date(), canvasArtifact);
+
+  return {
+    ok: true,
+    ...saved,
+    imageCount: saved.handoffAssetNames.length,
+    markdownLength: markdown.length,
+  };
+}

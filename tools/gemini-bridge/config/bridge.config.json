@@ -1,0 +1,70 @@
+{
+  "controlPort": 19224,
+  "allowAutoFallbackModeB": false,
+  "modeA": {
+    "host": "127.0.0.1",
+    "port": 19222,
+    "probeTimeoutMs": 800
+  },
+  "modeB": {
+    "host": "127.0.0.1",
+    "port": 19223,
+    "appUrl": "https://gemini.google.com/app",
+    "profileDir": "~/.gemini/hi-gemini/chrome-profile",
+    "startupTimeoutMs": 15000
+  },
+  "tiling": {
+    "enabled": true,
+    "autoOnLaunch": false,
+    "leftRatio": 0.55,
+    "rightRatio": 0.45,
+    "antigravityProcessNames": [
+      "Antigravity"
+    ],
+    "geminiTitleKeywords": [
+      "Gemini"
+    ]
+  },
+  "transcript": {
+    "defaultTurns": 3,
+    "minTurns": 0,
+    "maxTurns": 10,
+    "maxCharsPerMessage": 3500,
+    "deepIntentModes": [
+      "architecture",
+      "debugging"
+    ],
+    "budgets": {
+      "standard": {
+        "latestTurnChars": 3500,
+        "olderTurnChars": 1500,
+        "totalMaxChars": 8000,
+        "keepCodeBlocks": false
+      },
+      "deep": {
+        "latestTurnChars": 6000,
+        "olderTurnChars": 2500,
+        "totalMaxChars": 15000,
+        "keepCodeBlocks": true
+      },
+      "full": {
+        "latestTurnChars": 25000,
+        "olderTurnChars": 25000,
+        "totalMaxChars": 25000,
+        "keepCodeBlocks": true
+      }
+    }
+  },
+  "sender": {
+    "imageUploadTimeoutMs": 15000,
+    "navigationTimeoutMs": 20000,
+    "newUrlCaptureTimeoutMs": 20000,
+    "contextAsFileThreshold": 0
+  },
+  "harvester": {
+    "streamStableMs": 1500,
+    "streamPollIntervalMs": 300,
+    "streamMaxWaitMs": 300000,
+    "minImageDimensionPx": 64
+  }
+}

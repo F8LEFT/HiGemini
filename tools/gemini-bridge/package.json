@@ -1,0 +1,30 @@
+{
+  "name": "antigravity-gemini-bridge",
+  "version": "2.1.0",
+  "description": "Dual-mode adaptive CDP bridge with In-Page Shadow DOM HUD and native Antigravity 2.0 MCP App console.",
+  "type": "module",
+  "bin": {
+    "ag-bridge": "./scripts/start-bridge.mjs"
+  },
+  "scripts": {
+    "start": "node ./scripts/start-bridge.mjs",
+    "check": "node ./scripts/start-bridge.mjs --check",
+    "build:mcp-app": "node ./scripts/build-mcp-app.mjs",
+    "install:plugin": "node ./scripts/install-plugin.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.12.0",
+    "playwright-core": "^1.50.0",
+    "turndown": "^7.2.0",
+    "turndown-plugin-gfm": "^1.0.2",
+    "zod": "^3.24.0"
+  },
+  "devDependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.0.0",
+    "esbuild": "^0.25.0"
+  }
+}

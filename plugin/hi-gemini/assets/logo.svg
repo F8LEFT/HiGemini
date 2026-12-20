@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="hi-gemini-grad" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#3B82F6"/>
+      <stop offset="55%" stop-color="#6366F1"/>
+      <stop offset="100%" stop-color="#A855F7"/>
+    </linearGradient>
+  </defs>
+  <rect x="14" y="14" width="100" height="100" rx="28" fill="url(#hi-gemini-grad)"/>
+  <path d="M64 31C66.6 50.2 77.8 61.4 97 64C77.8 66.6 66.6 77.8 64 97C61.4 77.8 50.2 66.6 31 64C50.2 61.4 61.4 50.2 64 31Z" fill="#FFFFFF"/>
+  <circle cx="88" cy="40" r="5" fill="#E0E7FF"/>
+</svg>

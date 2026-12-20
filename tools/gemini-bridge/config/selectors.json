@@ -1,0 +1,187 @@
+{
+  "gemini": {
+    "input": [
+      "rich-textarea div[contenteditable='true']",
+      "div[contenteditable='true'][role='textbox']",
+      "div[role='textbox'][aria-label*='Gemini']",
+      "div[role='textbox'][aria-label*='prompt']",
+      "div[role='textbox'][aria-label*='输入']",
+      "textarea[aria-label*='prompt']",
+      "div[contenteditable='true']"
+    ],
+    "sendButton": [
+      "button.send-button",
+      "button[aria-label*='Send message']",
+      "button[aria-label*='Send']",
+      "button[aria-label*='发送消息']",
+      "button[aria-label*='发送']",
+      "button[data-test-id='send-button']",
+      "button[type='submit']"
+    ],
+    "stopButton": [
+      "button[aria-label*='Stop response']",
+      "button[aria-label*='Stop generating']",
+      "button[aria-label*='Stop']",
+      "button[aria-label*='停止']",
+      "button.stop-button",
+      "button[data-test-id='stop-button']"
+    ],
+    "newChatButton": [
+      "a[href='/app'][aria-label*='New chat']",
+      "button[aria-label*='New chat']",
+      "a[aria-label*='New chat']",
+      "button[aria-label*='发起新对话']",
+      "button[aria-label*='新对话']",
+      "a[aria-label*='新对话']",
+      "side-nav-action-button a[href='/app']",
+      "[data-test-id='new-chat-button']"
+    ],
+    "inputAreaContainer": [
+      "input-area-v2",
+      "fieldset.input-area-fieldset",
+      ".input-area"
+    ],
+    "attachmentPreview": [
+      "uploader-file-preview",
+      "file-preview",
+      ".file-preview-container",
+      ".attachment-preview",
+      "[data-test-id*='attachment']",
+      ".image-preview img",
+      "img[src^='blob:']",
+      "img[src^='data:']",
+      "rich-textarea img"
+    ],
+    "attachmentLoading": [
+      "mat-progress-spinner",
+      "mat-progress-bar",
+      "[role='progressbar']",
+      ".loading-spinner",
+      "[aria-busy='true']"
+    ],
+    "modelResponse": [
+      "model-response",
+      "message-content[data-role='model']",
+      "[data-test-id='model-response']",
+      ".model-response-text",
+      "[data-message-author-role='model']"
+    ],
+    "responseContent": [
+      "message-content .markdown",
+      ".markdown.markdown-main-panel",
+      ".model-response-text .markdown",
+      ".markdown",
+      "message-content",
+      ".response-content"
+    ],
+    "responseNoise": [
+      "message-actions",
+      ".response-footer",
+      ".response-container-footer",
+      ".buttons-container",
+      ".action-buttons",
+      ".feedback-buttons",
+      ".model-thoughts",
+      "model-thoughts",
+      "sources-carousel",
+      ".sources-container",
+      "source-footnote",
+      "button[aria-label*='Good response']",
+      "button[aria-label*='Bad response']",
+      "button[aria-label*='Copy']",
+      "button[aria-label*='More']",
+      "button[aria-label*='复制']",
+      "button[aria-label*='点赞']",
+      "button[aria-label*='点踩']",
+      ".code-block-decoration button",
+      ".table-footer",
+      "mat-icon",
+      "tts-control"
+    ],
+    "topOffsetTargets": [
+      "chat-app",
+      "bard-sidenav-container",
+      "main",
+      "body"
+    ],
+    "topOffsetContainer": [
+      "chat-app"
+    ],
+    "fixedTopZeroTargets": [
+      ".side-nav-menu-button",
+      ".boqOnegoogleliteOgbOneGoogleBar"
+    ],
+    "fixedTopEightTargets": [
+      "top-bar-actions"
+    ],
+    "fileInputDocs": [
+      "input[type='file'].hidden-file-input[accept*='.pdf']",
+      "input[type='file'][accept*='.pdf']",
+      "input[type='file']"
+    ],
+    "fileInputMedia": [
+      "input[type='file'].hidden-file-input[accept*='video/*']",
+      "input[type='file'][accept*='video/*']",
+      "input[type='file'][accept*='image/*']",
+      "input[type='file']"
+    ],
+    "uploadToolsButton": [
+      "button[aria-label*='Upload & tools']",
+      "button[aria-label*='Add files']",
+      "button[aria-label*='上传']",
+      "button[aria-label*='添加文件']"
+    ],
+    "uploadFilesMenuItem": [
+      "button:has-text('Upload files')",
+      "button:has-text('上传文件')",
+      "[role='menuitem']:has-text('Upload files')",
+      "[role='menuitem']:has-text('上传文件')"
+    ],
+    "canvasToolButton": [
+      "button:has-text('Canvas')",
+      "[role='menuitem']:has-text('Canvas')",
+      "button[aria-label*='Canvas']",
+      "[data-test-id*='canvas']"
+    ],
+    "deepResearchToolButton": [
+      "button:has-text('Deep Research')",
+      "[role='menuitem']:has-text('Deep Research')",
+      "button[aria-label*='Deep Research']",
+      "button:has-text('深度研究')"
+    ],
+    "canvasPanel": [
+      "immersive-panel",
+      "code-immersive-panel",
+      "document-immersive-panel",
+      "[data-test-id*='immersive']",
+      ".immersive-panel",
+      ".canvas-panel"
+    ],
+    "canvasContent": [
+      ".ProseMirror",
+      "[contenteditable='true'].document-editor",
+      ".cm-content",
+      "pre code",
+      ".markdown",
+      "textarea"
+    ],
+    "canvasTitle": [
+      ".immersive-header h1",
+      ".immersive-header h2",
+      "[data-test-id*='immersive-title']",
+      ".canvas-title",
+      "input[aria-label*='Title']"
+    ]
+  },
+  "antigravity": {
+    "input": [
+      "div[contenteditable='true'][role='textbox']",
+      "textarea[placeholder*='Ask']",
+      "textarea[placeholder*='Message']",
+      "textarea[placeholder*='输入']",
+      "div[contenteditable='true'][data-lexical-editor='true']",
+      "div[contenteditable='true']",
+      "textarea"
+    ]
+  }
+}
