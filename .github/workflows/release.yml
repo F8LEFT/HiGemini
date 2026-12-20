@@ -1,0 +1,117 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag name (e.g. v2.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+          cache-dependency-path: tools/gemini-bridge/package-lock.json
+
+      - name: Install dependencies
+        run: npm --prefix tools/gemini-bridge ci
+
+      - name: Run unit tests
+        run: npm --prefix tools/gemini-bridge test
+
+      - name: Build MCP App frontend
+        run: npm --prefix tools/gemini-bridge run build:mcp-app
+
+      - name: Resolve release tag
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            PKG_VER="$(node -p "require('./tools/gemini-bridge/package.json').version")"
+            TAG="v${PKG_VER}"
+          fi
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "bundle_name=hi-gemini-${TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Assemble standalone cross-platform bundle
+        env:
+          BUNDLE_NAME: ${{ steps.meta.outputs.bundle_name }}
+        run: |
+          set -euo pipefail
+          STAGE="dist-release/${BUNDLE_NAME}"
+          rm -rf dist-release
+          mkdir -p "${STAGE}/tools/gemini-bridge/mcp-app"
+
+          cp -R plugin "${STAGE}/plugin"
+          cp README.md LICENSE "${STAGE}/"
+
+          cp tools/gemini-bridge/package.json tools/gemini-bridge/package-lock.json "${STAGE}/tools/gemini-bridge/"
+          cp -R tools/gemini-bridge/config "${STAGE}/tools/gemini-bridge/config"
+          cp -R tools/gemini-bridge/hud "${STAGE}/tools/gemini-bridge/hud"
+          cp -R tools/gemini-bridge/mcp-app/dist "${STAGE}/tools/gemini-bridge/mcp-app/dist"
+          cp -R tools/gemini-bridge/scripts "${STAGE}/tools/gemini-bridge/scripts"
+          cp -R tools/gemini-bridge/src "${STAGE}/tools/gemini-bridge/src"
+
+          npm --prefix "${STAGE}/tools/gemini-bridge" ci --omit=dev
+
+          touch "${STAGE}/.release-bundle"
+
+          cat > "${STAGE}/install.sh" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          if ! command -v node >/dev/null 2>&1; then
+            echo "[hi-gemini] 未检测到 Node.js (>= 20.0.0)，请先安装 Node.js 后重试。" >&2
+            exit 1
+          fi
+          exec node "${SCRIPT_DIR}/tools/gemini-bridge/scripts/install-plugin.mjs" --standalone "$@"
+          EOF
+          chmod +x "${STAGE}/install.sh"
+
+          mkdir -p dist-artifacts
+          tar -C dist-release -czf "dist-artifacts/${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}"
+          (cd dist-release && zip -rq "../dist-artifacts/${BUNDLE_NAME}.zip" "${BUNDLE_NAME}")
+          (cd dist-artifacts && sha256sum "${BUNDLE_NAME}.tar.gz" "${BUNDLE_NAME}.zip" > SHA256SUMS.txt)
+          ls -lh dist-artifacts
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          BUNDLE_NAME: ${{ steps.meta.outputs.bundle_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist-artifacts/${BUNDLE_NAME}.tar.gz" \
+              "dist-artifacts/${BUNDLE_NAME}.zip" \
+              "dist-artifacts/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist-artifacts/${BUNDLE_NAME}.tar.gz" \
+              "dist-artifacts/${BUNDLE_NAME}.zip" \
+              "dist-artifacts/SHA256SUMS.txt" \
+              --title "Hi Gemini ${TAG}" \
+              --generate-notes
+          fi

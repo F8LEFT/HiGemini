@@ -22,7 +22,7 @@ npm --prefix tools/gemini-bridge run check
 # 手动启动桥接守护进程
 npm --prefix tools/gemini-bridge start
 
-# 运行全部单元测试（64 tests）
+# 运行全部单元测试（65 tests）
 npm --prefix tools/gemini-bridge test
 ```
 

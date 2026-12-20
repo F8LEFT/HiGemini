@@ -195,3 +195,22 @@ test('start-mcp-app.sh locates node and boots MCP server under bare macOS GUI PA
     fs.rmSync(tmpPluginDir, { recursive: true, force: true });
   }
 });
+
+test('install-plugin.mjs --standalone bundles bridge runtime and clears HI_GEMINI_WORKSPACE_ROOT', () => {
+  const tmpPluginDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hi-gemini-standalone-'));
+  try {
+    execFileSync(process.execPath, [INSTALL_SCRIPT, '--standalone', '--dest', tmpPluginDir], { encoding: 'utf8' });
+    const bridgeDir = path.join(tmpPluginDir, 'bridge');
+    assert.ok(fs.existsSync(path.join(bridgeDir, 'src', 'mcp-app-server.mjs')));
+    assert.ok(fs.existsSync(path.join(bridgeDir, 'config', 'bridge.config.json')));
+    assert.ok(fs.existsSync(path.join(bridgeDir, 'hud', 'hud.js')));
+    assert.ok(fs.existsSync(path.join(bridgeDir, 'mcp-app', 'dist', 'app.html')));
+    assert.ok(fs.existsSync(path.join(bridgeDir, 'node_modules')));
+
+    const pathsEnv = fs.readFileSync(path.join(tmpPluginDir, 'bin', 'paths.env'), 'utf8');
+    assert.ok(pathsEnv.includes(`HI_GEMINI_BRIDGE_ROOT="${bridgeDir}"`));
+    assert.ok(pathsEnv.includes('HI_GEMINI_WORKSPACE_ROOT=""'));
+  } finally {
+    fs.rmSync(tmpPluginDir, { recursive: true, force: true });
+  }
+});

@@ -124,21 +124,32 @@ flowchart LR
 - **Antigravity 2.0+**（Mode A 推荐）或本机已安装的 Google Chrome / Microsoft Edge（Mode B）
 - **macOS / Windows / Linux**（已在 macOS 完整实测）
 
-### 1. 克隆并安装依赖
+### 1. 安装插件
+
+#### 方式一：下载 Release 自包含发布包（推荐普通用户，免 `npm install`）
+1. 前往 [GitHub Releases](https://github.com/F8LEFT/HiGemini/releases) 下载最新版本的 **`hi-gemini-v*.tar.gz`**（macOS / Linux）或 **`hi-gemini-v*.zip`**（Windows / 通用）。
+   > 发布包已预装纯 JS 生产依赖与构建好的 MCP App 前端资源，跨平台通用。
+2. 解压后运行一键安装脚本：
+   ```bash
+   # macOS / Linux
+   ./install.sh
+
+   # 或全平台通用
+   node tools/gemini-bridge/scripts/install-plugin.mjs --standalone
+   ```
+3. 安装脚本会将插件与运行时完整拷贝至 `~/.gemini/config/plugins/hi-gemini/`，并固化当前 `node` 绝对路径。**安装完成后可直接删除解压目录。**
+
+#### 方式二：从源码克隆安装（推荐开发者）
 ```bash
-git clone <your-repo-url>
+git clone https://github.com/F8LEFT/HiGemini.git
 cd HiGemini
 npm --prefix tools/gemini-bridge install
-```
-
-### 2. 构建并安装全局原生 MCP App 插件（推荐）
-```bash
 npm --prefix tools/gemini-bridge run build:mcp-app
 npm --prefix tools/gemini-bridge run install:plugin
 ```
-安装脚本会自动将 [plugin/hi-gemini](./plugin/hi-gemini) 部署到 `~/.gemini/config/plugins/hi-gemini/`，并固化当前 NVM/系统的 `node` 绝对路径，避免 macOS GUI `PATH` 找不到 `node`。
+源码安装默认将插件指向当前仓库目录，修改代码后无需重新复制（如需像发布包一样完全独立拷贝安装，可改用 `node tools/gemini-bridge/scripts/install-plugin.mjs --standalone`）。
 
-### 3. 开启 Mode A 内联调试端口（仅首次）
+### 2. 开启 Mode A 内联调试端口（仅首次）
 1. 重启 Antigravity 后，在**左侧全局侧边栏**打开 **`Hi Gemini`** 控制台；
 2. 在「Mode A 桌面启动器配置」中：
    - 可一键生成 **`Antigravity (Hi Gemini).app`**（桌面或应用程序目录）；
@@ -185,7 +196,7 @@ HiGemini/
 │   ├── mcp-app/                   # Antigravity 原生控制台前端（esbuild 构建）
 │   ├── scripts/                   # start-bridge / build-mcp-app / install-plugin / 启动脚本
 │   ├── src/                       # 守护进程、双模路由、CDP 隔离注入、脱敏打包与收割引擎
-│   └── test/                      # 64 个 Node 原生单元测试
+│   └── test/                      # 65 个 Node 原生单元测试
 └── README.md
 ```
 
