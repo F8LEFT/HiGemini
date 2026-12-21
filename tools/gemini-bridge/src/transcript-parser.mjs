@@ -369,30 +369,61 @@ const DEBUG_TAG_RE = /报错|失败|bug|异常|排查|卡死|卡顿|不生效|�
 const DISCUSS_TAG_RE = /[？?]|怎么|如何|要不要|什么程度|还能怎么|怎样|是不是|为何|为什么|能否|对比|方案/i;
 const BOILERPLATE_TOPIC_RE = /^(?:先提交|提交|验证与运行状态|验证|运行状态|变更统计|总结|Commit|提示|注意)$/i;
 
+function matchesAnyKeyword(text, keywords) {
+  if (!text || !Array.isArray(keywords) || keywords.length === 0) return false;
+  const lower = text.toLowerCase();
+  for (const kw of keywords) {
+    if (typeof kw !== 'string') continue;
+    const trimmed = kw.trim();
+    if (trimmed && lower.includes(trimmed.toLowerCase())) return true;
+  }
+  return false;
+}
+
 /**
  * Classifies a turn into at most one high-signal semantic tag and whether it is trivial.
+ * Priority: handoff > debug > gate > commit / confirm > discuss.
+ * Turns matching `domainRedLines` or `l3L4Escalation` are never marked trivial.
  */
-export function classifyTurnTag(userText) {
+export function classifyTurnTag(userText, options = {}) {
   const clean = String(userText || '').trim();
+  const assistantText = typeof options?.assistantText === 'string' ? options.assistantText : '';
+  const monitoredKeywords = options?.monitoredKeywords && typeof options.monitoredKeywords === 'object'
+    ? options.monitoredKeywords
+    : null;
+  const combined = assistantText ? `${clean}\n${assistantText}` : clean;
+
+  const hasRedLine = monitoredKeywords
+    ? (matchesAnyKeyword(combined, monitoredKeywords.domainRedLines)
+      || matchesAnyKeyword(combined, monitoredKeywords.l3L4Escalation))
+    : false;
+  const withRedLineGuard = (res) => (hasRedLine ? { ...res, isTrivial: false } : res);
+
   if (!clean) {
-    return { tag: { type: 'confirm', label: '确认' }, isTrivial: true };
+    return withRedLineGuard({ tag: { type: 'confirm', label: '确认' }, isTrivial: true });
   }
   if (HANDOFF_TAG_RE.test(clean)) {
     return { tag: { type: 'handoff', label: '回传' }, isTrivial: false };
   }
+  const isDebug = DEBUG_TAG_RE.test(clean);
+  const hitsGate = monitoredKeywords ? matchesAnyKeyword(combined, monitoredKeywords.gateCommands) : false;
+  const assistantShowsFailure = hitsGate && /(?:fail\s+[1-9]|failed|error:|assertionerror|traceback|退出码\s*[1-9]|未通过|失败\s*[1-9])/i.test(assistantText);
+  if (isDebug || assistantShowsFailure) {
+    return { tag: { type: 'debug', label: '排错' }, isTrivial: false };
+  }
+  if (hitsGate) {
+    return { tag: { type: 'gate', label: '门禁' }, isTrivial: false };
+  }
   if (TRIVIAL_COMMIT_RE.test(clean)) {
-    return { tag: { type: 'commit', label: '提交' }, isTrivial: true };
+    return withRedLineGuard({ tag: { type: 'commit', label: '提交' }, isTrivial: true });
   }
   if (clean.length <= 10 && PURE_CONFIRM_RE.test(clean)) {
-    return { tag: { type: 'confirm', label: '确认' }, isTrivial: true };
-  }
-  if (DEBUG_TAG_RE.test(clean)) {
-    return { tag: { type: 'debug', label: '排错' }, isTrivial: false };
+    return withRedLineGuard({ tag: { type: 'confirm', label: '确认' }, isTrivial: true });
   }
   if (DISCUSS_TAG_RE.test(clean)) {
     return { tag: { type: 'discuss', label: '探讨' }, isTrivial: false };
   }
-  return { tag: null, isTrivial: false };
+  return withRedLineGuard({ tag: null, isTrivial: false });
 }
 
 function cleanTopicSnippet(raw) {
@@ -695,7 +726,10 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
     };
     const sanitizedFullText = formatTurnsForPrompt([truncatedTurn], { workspaceRoot });
 
-    const { tag, isTrivial } = classifyTurnTag(turn.user);
+    const { tag, isTrivial } = classifyTurnTag(turn.user, {
+      assistantText: turn.assistant,
+      monitoredKeywords: options.monitoredKeywords || null,
+    });
     const cleanTitleRaw = sanitizeContextForWeb(neutralizeHandoffPrompt(turn.user || ''), { workspaceRoot })
       .replace(/^[#>*\-\s]+/, '')
       .replace(/\s+/g, ' ')

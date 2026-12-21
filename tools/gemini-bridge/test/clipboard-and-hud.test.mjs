@@ -133,6 +133,11 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-file-input',
     'ag-workspace-btn',
     'ag-workspace-popover',
+    'ag-ws-sdd-init',
+    'ag-ws-sdd-init-btn',
+    'ag-ws-sdd-bundles',
+    'ag-ws-sdd-risk',
+    'ag-ws-sdd-bundle-row',
     'ag-git-diff-check',
     'ag-ws-search',
     'ag-ws-file-list',
@@ -143,6 +148,7 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-collapse-btn',
     'ag-send-btn',
     'ag-thumb-preview',
+    'ag-path-tooltip',
     'ag-lightbox',
     'ag-lightbox-img',
     'ag-lightbox-close',
@@ -166,6 +172,7 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
   collectChildrenOfShell(drawerNode);
   const directShellIds = new Set(rootChildren.map((n) => n.attrs?.id).filter(Boolean));
   assert.ok(directShellIds.has('ag-thumb-preview'), '#ag-thumb-preview must be a direct child of .ag-shell');
+  assert.ok(directShellIds.has('ag-path-tooltip'), '#ag-path-tooltip must be a direct child of .ag-shell');
   assert.ok(directShellIds.has('ag-lightbox'), '#ag-lightbox must be a direct child of .ag-shell');
 
   const metaIdx = html.indexOf('class="ag-meta-row"');
@@ -212,6 +219,20 @@ test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, 
   assert.ok(/\.ag-tp-list\s*\{[^}]*max-height:\s*148px/.test(css), 'hud.css must cap .ag-tp-list max-height at 148px');
   assert.ok(/\.ag-tp-row\[data-trivial="true"\]:not\(\[data-checked="true"\]\)\s*\{[^}]*opacity:\s*0\.55/.test(css), 'hud.css must dim unchecked trivial rows to 0.55');
   assert.ok(css.includes('.ag-tp-tag') && css.includes('.ag-tp-preview-pill'), 'hud.css must define .ag-tp-tag and .ag-tp-preview-pill');
+  assert.ok(css.includes('.ag-tp-tag[data-tag="gate"]'), 'hud.css must style gate semantic tag');
+  assert.ok(css.includes('.ag-ws-risk-badge'), 'hud.css must style workspace risk badges');
+  assert.ok(
+    /\.ag-ws-popover\s*\{[^}]*top:\s*calc\(100%\s*\+\s*8px\)/.test(css)
+    && !/\.ag-ws-popover\s*\{[^}]*bottom:\s*calc\(100%\s*\+\s*8px\)/.test(css),
+    '.ag-ws-popover must expand downward (top: calc(100% + 8px)) to avoid top viewport clipping'
+  );
+  assert.ok(
+    /\.ag-path-tooltip\s*\{[^}]*position:\s*fixed[^}]*pointer-events:\s*none/.test(css),
+    'hud.css must style .ag-path-tooltip as fixed pointer-events: none'
+  );
+  assert.ok(codeOnly.includes('showPathTooltip') && codeOnly.includes('hidePathTooltip'), 'hud.js must wire full-path hover tooltip');
+  assert.ok(codeOnly.includes('positionWsPopover'), 'hud.js must clamp @ 项目 popover within viewport bounds');
+  assert.ok(codeOnly.includes('prepareSddInit') && codeOnly.includes('sentBundleKeys'), 'hud.js must wire SDD init and incremental bundle keys');
   execFileSync(process.execPath, ['--check', jsPath]);
 });
 

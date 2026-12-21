@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildPrompt, createContextNotesFile, extractGeminiChatId, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, extractGeminiChatId, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { htmlToGfmMarkdown, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -216,6 +216,10 @@ test('writeHarvestArtifacts writes assets, timestamped spec, and latest-spec.md'
     assert.equal(withCanvas.canvasFilename, 'canvas-20261219-134000.html');
     assert.ok(fs.existsSync(withCanvas.canvasPath));
     assert.ok(fs.existsSync(path.join(tmpDir, 'latest-canvas.html')));
+    const specWithCanvas = fs.readFileSync(withCanvas.specPath, 'utf8');
+    assert.ok(specWithCanvas.includes('关联 Canvas 原型产物'), 'Spec must note linked Canvas artifact in header');
+    assert.ok(specWithCanvas.includes('.antigravity/specs/canvas-20261219-134000.html'));
+    assert.equal(fs.readFileSync(withCanvas.latestSpecPath, 'utf8'), specWithCanvas);
     const cmdCanvas = formatHandoffCommand(PROMPTS, withCanvas.specRelPath, [], withCanvas.canvasRelPath);
     assert.ok(cmdCanvas.includes('@.antigravity/specs/canvas-20261219-134000.html'));
   } finally {
@@ -371,4 +375,55 @@ test('countAttachments scopes preview/loading queries to inputAreaContainer and 
   assert.ok(fnBody.includes('root.querySelectorAll'));
   assert.ok(fnBody.includes('isVisible(el)'));
   assert.equal(fnBody.includes('document.querySelectorAll'), false);
+});
+
+test('buildManifestGuidanceSuffix and buildPrompt weave Canvas prototype specs and layerOrder gently', () => {
+  const manifest = {
+    uiPrototype: {
+      enabled: true,
+      carrier: 'gemini-canvas',
+      viewports: ['Desktop 1440x900', 'Mobile 390x844'],
+      requiredStates: ['Default', 'Loading', 'Empty', 'Error'],
+      designTokensSummary: '暖纸感浅色基线与等宽数字',
+      antiPatterns: ['霓虹渐变', '指令式喊单'],
+    },
+    executionWorkflow: {
+      layerOrder: ['core', 'backend', 'contracts', 'frontend'],
+    },
+  };
+
+  const canvasGuidance = buildManifestGuidanceSuffix({
+    intentModeId: 'ui_review',
+    geminiTool: 'canvas',
+    manifest,
+  });
+  assert.ok(canvasGuidance.includes('Desktop 1440x900 / Mobile 390x844'));
+  assert.ok(canvasGuidance.includes('Default、Loading、Empty、Error'));
+  assert.ok(canvasGuidance.includes('暖纸感浅色基线与等宽数字'));
+  assert.ok(canvasGuidance.includes('霓虹渐变、指令式喊单'));
+
+  const firstPlanPrompt = buildPrompt(PROMPTS, {
+    intentModeId: 'planning',
+    userInput: '设计期权链筛选页',
+    geminiTool: 'canvas',
+    manifest,
+    includeDirective: true,
+  });
+  assert.ok(firstPlanPrompt.includes('core → backend → contracts → frontend'));
+  assert.ok(firstPlanPrompt.includes('零后端依赖的单页预览'));
+
+  // Same-preset follow-up with Canvas toggled on still gets gentle Canvas spec clause
+  const followUpCanvas = buildPrompt(PROMPTS, {
+    intentModeId: 'ui_review',
+    userInput: '把筛选栏再紧凑一点',
+    geminiTool: 'canvas',
+    manifest,
+    includeDirective: false,
+  });
+  assert.ok(followUpCanvas.includes('零后端依赖的单页预览'));
+  assert.equal(followUpCanvas.includes('core → backend'), false);
+
+  // Disabled UI prototype omits Canvas clause cleanly
+  const disabledManifest = { ...manifest, uiPrototype: { ...manifest.uiPrototype, enabled: false } };
+  assert.equal(buildManifestGuidanceSuffix({ intentModeId: 'ui_review', geminiTool: 'canvas', manifest: disabledManifest }), '');
 });

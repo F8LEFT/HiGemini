@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getGlobalBridgePaths } from './session-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -377,5 +378,53 @@ export function buildSddInitPayload(workspaceRoot, options = {}) {
     fingerprintSize: Buffer.byteLength(fingerprint.fingerprintMarkdown, 'utf8'),
     fingerprintMarkdown: fingerprint.fingerprintMarkdown,
     fingerprint,
+  };
+}
+
+export const SDD_INIT_RECOMMENDED_PROMPT =
+  '请结合附件中的元宪章蓝图与仓库嗅探指纹，先按 Pass 1 给出本项目的架构槽位推断、文件裁剪建议以及需要我确认的几个关键问题。';
+
+/**
+ * Merges the built-in SDD Meta-Blueprint and current workspace fingerprint into a temporary
+ * Markdown attachment under `~/.gemini/hi-gemini/tmp/` without touching the workspace.
+ */
+export function createSddInitAttachmentFile(workspaceRoot, options = {}) {
+  const payload = buildSddInitPayload(workspaceRoot, options);
+  const { tmpDir } = getGlobalBridgePaths();
+  fs.mkdirSync(tmpDir, { recursive: true });
+  const now = Number.isFinite(options.now) ? options.now : Date.now();
+  const filename = `sdd-init-context-${now}.md`;
+  const filePath = path.join(tmpDir, filename);
+
+  const sections = [
+    `# SDD 宪章初始化上下文：${payload.projectName}`,
+    '',
+    '## 第一部分：仓库嗅探指纹（repo-fingerprint.md）',
+    '',
+    payload.fingerprintMarkdown.trim(),
+    '',
+    '---',
+    '',
+    '## 第二部分：元宪章配置蓝图（sdd-blueprint.md）',
+    '',
+    payload.blueprintMarkdown.trim(),
+    '',
+  ];
+  const body = sections.join('\n');
+  fs.writeFileSync(filePath, body, 'utf8');
+  const buf = Buffer.from(body, 'utf8');
+
+  return {
+    filePath,
+    filename,
+    name: filename,
+    mimeType: 'text/markdown',
+    size: buf.byteLength,
+    base64: buf.toString('base64'),
+    isImage: false,
+    isVideo: false,
+    isGreenfield: payload.isGreenfield,
+    projectName: payload.projectName,
+    recommendedPrompt: SDD_INIT_RECOMMENDED_PROMPT,
   };
 }

@@ -14,9 +14,16 @@ import {
 } from '../src/sdd-manifest-schema.mjs';
 import {
   SDD_BLUEPRINT_PATH,
+  SDD_INIT_RECOMMENDED_PROMPT,
   buildSddInitPayload,
+  createSddInitAttachmentFile,
   inspectWorkspaceRepo,
 } from '../src/repo-inspector.mjs';
+import {
+  getSessionBinding,
+  incrementSessionSendCount,
+  setSessionBinding,
+} from '../src/session-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -288,5 +295,60 @@ test('sdd-manifest-schema.mjs and repo-inspector.mjs remain pure (no Playwright/
     assert.equal(src.includes('playwright-core'), false, `${rel} must not import playwright-core`);
     assert.equal(src.includes('hud-injector'), false, `${rel} must not import hud-injector`);
     assert.equal(src.includes('window-tiler'), false, `${rel} must not import window-tiler`);
+  }
+});
+
+test('createSddInitAttachmentFile writes merged blueprint + fingerprint to global tmpDir without touching workspace', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sdd-init-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sdd-init-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  try {
+    fs.writeFileSync(path.join(tmpWs, 'package.json'), JSON.stringify({ name: 'init-demo', scripts: { test: 'node --test' } }), 'utf8');
+    const att = createSddInitAttachmentFile(tmpWs, { now: 1700000001234 });
+    assert.equal(att.filename, 'sdd-init-context-1700000001234.md');
+    assert.equal(att.mimeType, 'text/markdown');
+    assert.equal(att.isImage, false);
+    assert.ok(att.filePath.startsWith(tmpGlobal), 'Must store init attachment inside global tmpDir');
+    assert.equal(fs.existsSync(path.join(tmpWs, '.antigravity')), false, 'Must NOT pollute workspace');
+    assert.equal(att.recommendedPrompt, SDD_INIT_RECOMMENDED_PROMPT);
+    const decoded = Buffer.from(att.base64, 'base64').toString('utf8');
+    assert.ok(decoded.includes('init-demo'));
+    assert.ok(decoded.includes('SDD Meta-Blueprint'));
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('session binding tracks sentBundleKeys incrementally and resets on chatId rebind', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-sdd-sent-bundles-'));
+  try {
+    setSessionBinding(tmpWs, 'conv-sdd-1', 'https://gemini.google.com/app/chatS1', {
+      sendCount: 1,
+      lastSentPreset: 'architecture',
+      sentBundleKeys: ['constitution'],
+    });
+    assert.deepEqual(getSessionBinding(tmpWs, 'conv-sdd-1').sentBundleKeys, ['constitution']);
+
+    // Same-preset follow-up with no new bundles keeps existing sentBundleKeys
+    incrementSessionSendCount(tmpWs, 'conv-sdd-1', 'architecture', []);
+    assert.deepEqual(getSessionBinding(tmpWs, 'conv-sdd-1').sentBundleKeys, ['constitution']);
+
+    // Switch to ui_review adds design bundle without duplicating constitution
+    incrementSessionSendCount(tmpWs, 'conv-sdd-1', 'ui_review', ['design', 'constitution']);
+    assert.deepEqual(getSessionBinding(tmpWs, 'conv-sdd-1').sentBundleKeys, ['constitution', 'design']);
+
+    // Rebind to a new chatId resets both lastSentPreset and sentBundleKeys
+    setSessionBinding(tmpWs, 'conv-sdd-1', 'https://gemini.google.com/app/chatS2', {
+      chatId: 'chatS2',
+    });
+    const rebound = getSessionBinding(tmpWs, 'conv-sdd-1');
+    assert.equal(rebound.lastSentPreset, null);
+    assert.deepEqual(rebound.sentBundleKeys, []);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });

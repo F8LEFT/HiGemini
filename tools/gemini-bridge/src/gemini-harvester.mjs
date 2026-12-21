@@ -557,10 +557,8 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
   const specPath = path.join(specsDir, specFilename);
   const latestSpecPath = path.join(specsDir, 'latest-spec.md');
 
-  fs.writeFileSync(specPath, markdown, 'utf8');
-  fs.writeFileSync(latestSpecPath, markdown, 'utf8');
-
   let canvasInfo = {};
+  let finalMarkdown = markdown;
   if (canvasArtifact && typeof canvasArtifact.content === 'string' && canvasArtifact.content.trim().length > 0) {
     const ext = String(canvasArtifact.ext || 'md').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'md';
     const canvasFilename = `canvas-${stamp}.${ext}`;
@@ -574,7 +572,13 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
       canvasRelPath: `.antigravity/specs/${canvasFilename}`,
       canvasTitle: canvasArtifact.title || '',
     };
+    const titleSuffix = canvasInfo.canvasTitle ? `（${canvasInfo.canvasTitle}）` : '';
+    const headerNote = `> 🎨 关联 Canvas 原型产物：\`${canvasInfo.canvasRelPath}\`${titleSuffix}\n\n`;
+    finalMarkdown = `${headerNote}${markdown}`;
   }
+
+  fs.writeFileSync(specPath, finalMarkdown, 'utf8');
+  fs.writeFileSync(latestSpecPath, finalMarkdown, 'utf8');
 
   return {
     specFilename,

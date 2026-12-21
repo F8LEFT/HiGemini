@@ -108,6 +108,20 @@ export function readSessionMap(workspaceRoot) {
   return data && typeof data === 'object' && !Array.isArray(data) ? data : {};
 }
 
+function normalizeSentBundleKeys(value) {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of value) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  return out;
+}
+
 function normalizeBindingEntry(entry) {
   if (!entry) return null;
   if (typeof entry === 'string') {
@@ -118,6 +132,7 @@ function normalizeBindingEntry(entry) {
       workspaceRoot: '',
       sendCount: 0,
       lastSentPreset: null,
+      sentBundleKeys: [],
       updatedAt: 0,
     };
   }
@@ -131,6 +146,7 @@ function normalizeBindingEntry(entry) {
       lastSentPreset: typeof entry.lastSentPreset === 'string' && entry.lastSentPreset.trim()
         ? entry.lastSentPreset.trim()
         : null,
+      sentBundleKeys: normalizeSentBundleKeys(entry.sentBundleKeys),
       updatedAt: Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0,
     };
   }
@@ -170,6 +186,9 @@ function writeBindingIntoMap(mapPath, conversationId, url, extra = {}) {
   const nextLastSentPreset = extra.lastSentPreset !== undefined
     ? (typeof extra.lastSentPreset === 'string' && extra.lastSentPreset.trim() ? extra.lastSentPreset.trim() : null)
     : (isChatChanged ? null : (prev?.lastSentPreset ?? null));
+  const nextSentBundleKeys = extra.sentBundleKeys !== undefined
+    ? normalizeSentBundleKeys(extra.sentBundleKeys)
+    : (isChatChanged ? [] : normalizeSentBundleKeys(prev?.sentBundleKeys));
 
   const next = {
     url,
@@ -178,6 +197,7 @@ function writeBindingIntoMap(mapPath, conversationId, url, extra = {}) {
     workspaceRoot: extra.workspaceRoot !== undefined ? (extra.workspaceRoot || '') : (prev?.workspaceRoot || ''),
     sendCount: Number.isFinite(extra.sendCount) ? extra.sendCount : (prev?.sendCount ?? 0),
     lastSentPreset: nextLastSentPreset,
+    sentBundleKeys: nextSentBundleKeys,
     updatedAt: Number.isFinite(extra.updatedAt) ? extra.updatedAt : Date.now(),
   };
   safeMap[conversationId] = next;
@@ -262,7 +282,7 @@ export function listSessionBindings(workspaceRoot) {
   return listBindingsFromMap(readSessionMap(workspaceRoot));
 }
 
-export function incrementSessionSendCount(workspaceRoot, conversationId, lastSentPreset) {
+export function incrementSessionSendCount(workspaceRoot, conversationId, lastSentPreset, sentBundleKeysToAdd) {
   if (!conversationId) return null;
   const binding = getSessionBinding(workspaceRoot, conversationId);
   if (!binding) return null;
@@ -272,6 +292,10 @@ export function incrementSessionSendCount(workspaceRoot, conversationId, lastSen
   };
   if (typeof lastSentPreset === 'string' && lastSentPreset.trim()) {
     extra.lastSentPreset = lastSentPreset.trim();
+  }
+  const addKeys = normalizeSentBundleKeys(sentBundleKeysToAdd);
+  if (addKeys.length > 0) {
+    extra.sentBundleKeys = normalizeSentBundleKeys([...(binding.sentBundleKeys || []), ...addKeys]);
   }
   return setSessionBinding(workspaceRoot, conversationId, binding.url, extra);
 }
@@ -373,7 +397,7 @@ export function clearGlobalSessionBinding(conversationId, workspaceRoot = '') {
   return removed;
 }
 
-export function incrementGlobalSessionSendCount(conversationId, workspaceRoot = '', lastSentPreset) {
+export function incrementGlobalSessionSendCount(conversationId, workspaceRoot = '', lastSentPreset, sentBundleKeysToAdd) {
   if (!conversationId) return null;
   const binding = getGlobalSessionBinding(conversationId)
     || (workspaceRoot ? getSessionBinding(workspaceRoot, conversationId) : null);
@@ -386,6 +410,10 @@ export function incrementGlobalSessionSendCount(conversationId, workspaceRoot = 
   };
   if (typeof lastSentPreset === 'string' && lastSentPreset.trim()) {
     extra.lastSentPreset = lastSentPreset.trim();
+  }
+  const addKeys = normalizeSentBundleKeys(sentBundleKeysToAdd);
+  if (addKeys.length > 0) {
+    extra.sentBundleKeys = normalizeSentBundleKeys([...(binding.sentBundleKeys || []), ...addKeys]);
   }
   return setGlobalSessionBinding(conversationId, binding.url, extra);
 }

@@ -14,6 +14,7 @@ import {
 import { formatTurnsForPrompt, readRecentTurns } from './transcript-parser.mjs';
 import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
+import { loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
 
 export function extractGeminiChatId(url) {
   return extractChatIdFromUrl(url);
@@ -109,6 +110,46 @@ export function resolveDirectiveMode(binding, intentModeId = 'planning') {
 }
 
 /**
+ * Builds gentle, first-person SDD manifest guidance clauses (Canvas prototype specs
+ * and layer-ordered checklist hints) to weave naturally into the prompt suffix.
+ */
+export function buildManifestGuidanceSuffix({ intentModeId = 'planning', geminiTool = '', manifest = null } = {}) {
+  if (!manifest || typeof manifest !== 'object') return '';
+  const clauses = [];
+
+  if (
+    geminiTool === 'canvas'
+    && (intentModeId === 'planning' || intentModeId === 'ui_review')
+    && manifest.uiPrototype?.enabled === true
+  ) {
+    const ui = manifest.uiPrototype;
+    const viewports = Array.isArray(ui.viewports) && ui.viewports.length > 0 ? ui.viewports.join(' / ') : '';
+    const states = Array.isArray(ui.requiredStates) && ui.requiredStates.length > 0 ? ui.requiredStates.join('、') : '';
+    const tokens = typeof ui.designTokensSummary === 'string' ? ui.designTokensSummary.trim() : '';
+    const anti = Array.isArray(ui.antiPatterns) && ui.antiPatterns.length > 0 ? ui.antiPatterns.join('、') : '';
+    const details = [];
+    if (viewports) details.push(`覆盖 ${viewports} 视口`);
+    if (states) details.push(`涵盖 ${states} 状态`);
+    if (tokens) details.push(`视觉上参考「${tokens}」`);
+    if (anti) details.push(`并避开 ${anti}`);
+    clauses.push(
+      `如果用 Canvas 构建可交互原型，希望能做成零后端依赖的单页预览（顶部带轻量方案/状态切换栏）${details.length > 0 ? `，${details.join('，')}` : ''}。`
+    );
+  }
+
+  if (
+    (intentModeId === 'planning' || intentModeId === 'architecture')
+    && Array.isArray(manifest.executionWorkflow?.layerOrder)
+    && manifest.executionWorkflow.layerOrder.length > 0
+  ) {
+    const order = manifest.executionWorkflow.layerOrder.join(' → ');
+    clauses.push(`整理【开发落地清单】时，麻烦尽量按本项目 ${order} 的模块依赖顺序组织改动项，方便后续分段验证。`);
+  }
+
+  return clauses.join('');
+}
+
+/**
  * Renders either firstTurnTemplate or followUpTemplate from prompts.json.
  */
 export function buildPrompt(promptsConfig, options = {}) {
@@ -121,6 +162,8 @@ export function buildPrompt(promptsConfig, options = {}) {
     isPresetSwitch = false,
     hasImageAttachments = false,
     includeDirective,
+    geminiTool = '',
+    manifest = null,
     contextAttachedFilename = '',
   } = options;
 
@@ -153,6 +196,10 @@ export function buildPrompt(promptsConfig, options = {}) {
       modeDirective = `接下来想切到${modeLabel}视角：${modeDirective}`;
     }
   }
+  const manifestGuidance = buildManifestGuidanceSuffix({ intentModeId, geminiTool, manifest });
+  if (shouldIncludeDirective && manifestGuidance) {
+    modeDirective = modeDirective ? `${modeDirective}${manifestGuidance}` : manifestGuidance;
+  }
   const cleanUserInput = stripZeroWidthChars(String(userInput || '')).trim();
   const userSection = contextAttachedFilename
     ? `${cleanUserInput}\n\n（我把近期 ${turnCount || '几'} 条相关的开发背景记录整理在了附件 \`${contextAttachedFilename}\` 里，供你参考。）`
@@ -169,6 +216,23 @@ export function buildPrompt(promptsConfig, options = {}) {
     .replace(/\{\{TURN_COUNT\}\}/g, String(turnCount))
     .replace(/\{\{RECENT_TRANSCRIPT_SUMMARY\}\}/g, transcriptSummary.trim())
     .replace(/\{\{USER_INPUT\}\}/g, userSection);
+
+  // On same-preset follow-ups, still append gentle Canvas prototype specs if user explicitly toggled Canvas on.
+  if (
+    !shouldIncludeDirective
+    && geminiTool === 'canvas'
+    && (intentModeId === 'planning' || intentModeId === 'ui_review')
+    && manifest?.uiPrototype?.enabled === true
+  ) {
+    const canvasOnly = buildManifestGuidanceSuffix({
+      intentModeId: 'ui_review',
+      geminiTool: 'canvas',
+      manifest,
+    });
+    if (canvasOnly) {
+      rendered = `${rendered}\n\n（补充说明：${canvasOnly}）`;
+    }
+  }
 
   return rendered.replace(/\n{3,}/g, '\n\n').trim();
 }
@@ -517,7 +581,7 @@ async function clickSendOrEnter(page, selectors, timeoutMs = 5000) {
   return { sentVia: 'Enter' };
 }
 
-function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptPath, timeoutMs, onBound, syncGlobal = false, lastSentPreset = null) {
+function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptPath, timeoutMs, onBound, syncGlobal = false, lastSentPreset = null, sentBundleKeys = []) {
   if (!conversationId) return;
   const start = Date.now();
   const timer = setInterval(() => {
@@ -535,6 +599,7 @@ function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptP
         workspaceRoot,
         sendCount: 1,
         ...(typeof lastSentPreset === 'string' && lastSentPreset.trim() ? { lastSentPreset: lastSentPreset.trim() } : {}),
+        ...(Array.isArray(sentBundleKeys) && sentBundleKeys.length > 0 ? { sentBundleKeys } : {}),
       };
       const binding = syncGlobal
         ? setGlobalSessionBinding(conversationId, url, extra)
@@ -595,6 +660,12 @@ export async function sendToGemini(page, payload, deps) {
     : null;
   const currentPreset = String(payload?.intentModeId || 'planning').trim() || 'planning';
   const presetToPersist = rawTextOverride === null ? currentPreset : null;
+  const sentBundleKeysToPersist = rawTextOverride === null && Array.isArray(payload?.sentBundleKeys)
+    ? payload.sentBundleKeys.filter((k) => typeof k === 'string' && k.trim())
+    : [];
+  const activeSddManifest = deps.sddManifest !== undefined
+    ? deps.sddManifest
+    : (loadWorkspaceSddManifest(workspaceRoot, { checkExistence: false }).manifest || null);
   const hasImageAttachments = attachments.some((a) => {
     return a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/');
   });
@@ -665,6 +736,8 @@ export async function sendToGemini(page, payload, deps) {
       isPresetSwitch: directiveState.isPresetSwitch,
       includeDirective: directiveState.shouldIncludeDirective,
       hasImageAttachments,
+      geminiTool,
+      manifest: activeSddManifest,
       contextAttachedFilename: attachedName,
     });
   }
@@ -753,9 +826,9 @@ export async function sendToGemini(page, payload, deps) {
     if (conversationId) {
       if (binding) {
         if (syncGlobal) {
-          incrementGlobalSessionSendCount(conversationId, workspaceRoot, presetToPersist);
+          incrementGlobalSessionSendCount(conversationId, workspaceRoot, presetToPersist, sentBundleKeysToPersist);
         } else {
-          incrementSessionSendCount(workspaceRoot, conversationId, presetToPersist);
+          incrementSessionSendCount(workspaceRoot, conversationId, presetToPersist, sentBundleKeysToPersist);
         }
         if (typeof onStateChanged === 'function') onStateChanged();
       } else {
@@ -767,6 +840,7 @@ export async function sendToGemini(page, payload, deps) {
             workspaceRoot,
             sendCount: 1,
             ...(presetToPersist ? { lastSentPreset: presetToPersist } : {}),
+            ...(sentBundleKeysToPersist.length > 0 ? { sentBundleKeys: sentBundleKeysToPersist } : {}),
           };
           if (syncGlobal) {
             setGlobalSessionBinding(conversationId, page.url(), extra);
@@ -785,7 +859,8 @@ export async function sendToGemini(page, payload, deps) {
               if (typeof onStateChanged === 'function') onStateChanged();
             },
             syncGlobal,
-            presetToPersist
+            presetToPersist,
+            sentBundleKeysToPersist
           );
         }
       }

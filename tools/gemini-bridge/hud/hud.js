@@ -149,6 +149,11 @@
   const fileInput = $('ag-file-input');
   const workspaceBtn = $('ag-workspace-btn');
   const workspacePopover = $('ag-workspace-popover');
+  const wsSddInit = $('ag-ws-sdd-init');
+  const wsSddInitBtn = $('ag-ws-sdd-init-btn');
+  const wsSddBundles = $('ag-ws-sdd-bundles');
+  const wsSddRisk = $('ag-ws-sdd-risk');
+  const wsSddBundleRow = $('ag-ws-sdd-bundle-row');
   const gitDiffCheck = $('ag-git-diff-check');
   const wsSearchInput = $('ag-ws-search');
   const wsSectionLabel = $('ag-ws-section-label');
@@ -163,6 +168,7 @@
   const sendLabel = $('ag-send-label');
   const thumbPreview = $('ag-thumb-preview');
   const thumbPreviewImg = $('ag-thumb-preview-img');
+  const pathTooltip = $('ag-path-tooltip');
   const lightbox = $('ag-lightbox');
   const lightboxImg = $('ag-lightbox-img');
   const lightboxClose = $('ag-lightbox-close');
@@ -206,6 +212,9 @@
     images: [],
     workspaceFiles: [],
     includeGitDiff: false,
+    sddStatus: null,
+    sentBundleKeys: [],
+    selectedBundleKeys: [],
     wsCandidates: [],
     wsSectionLabel: '',
     wsSectionTitle: '',
@@ -221,6 +230,7 @@
   };
 
   const expandedTurnIds = new Set();
+  const dismissedBundleKeys = new Set();
 
   let wsSearchTimer = null;
 
@@ -398,6 +408,8 @@
 
   function applyServerState(next) {
     if (!next || typeof next !== 'object') return;
+    const prevConvId = state.conversationId;
+    const prevChatId = state.boundChatId;
     if (next.mode) state.mode = next.mode;
     if (next.modeLabel) state.modeLabel = next.modeLabel;
     if (typeof next.conversationId === 'string') state.conversationId = next.conversationId;
@@ -407,6 +419,20 @@
     if (typeof next.boundChatId === 'string') state.boundChatId = next.boundChatId;
     if (typeof next.isLockedToPage === 'boolean') state.isLockedToPage = next.isLockedToPage;
     if (Array.isArray(next.availableSessions)) state.availableSessions = next.availableSessions;
+    if (Array.isArray(next.sentBundleKeys)) state.sentBundleKeys = next.sentBundleKeys.slice();
+    if (next.sddStatus && typeof next.sddStatus === 'object') {
+      state.sddStatus = next.sddStatus;
+      if (Array.isArray(next.sddStatus.sentBundleKeys) && !Array.isArray(next.sentBundleKeys)) {
+        state.sentBundleKeys = next.sddStatus.sentBundleKeys.slice();
+      }
+    }
+    if (
+      (prevConvId && state.conversationId && prevConvId !== state.conversationId)
+      || (prevChatId && state.boundChatId !== prevChatId)
+    ) {
+      state.selectedBundleKeys = [];
+      dismissedBundleKeys.clear();
+    }
     if (Number.isFinite(next.defaultTurns)) {
       state.defaultTurns = next.defaultTurns;
       if (!state._turnsTouched) state.turns = next.defaultTurns;
@@ -416,6 +442,8 @@
     turnsVal.textContent = String(state.turns);
     syncContextControls();
     renderStatusBadge();
+    if (state.wsPopoverOpen) renderSddWorkspaceHeader();
+    renderImages();
   }
 
   function setPopoverOpen(open) {
@@ -466,6 +494,59 @@
   function hideHoverPreview() {
     activeHoverAnchor = null;
     if (thumbPreview) thumbPreview.hidden = true;
+  }
+
+  function hidePathTooltip() {
+    if (pathTooltip) pathTooltip.hidden = true;
+  }
+
+  function showPathTooltip(anchorEl, fullPath) {
+    if (!pathTooltip || !anchorEl || !fullPath) return;
+    while (pathTooltip.firstChild) pathTooltip.removeChild(pathTooltip.firstChild);
+    const slashIdx = fullPath.lastIndexOf('/');
+    if (slashIdx >= 0) {
+      const dirSpan = document.createElement('span');
+      dirSpan.className = 'ag-path-tip-dir';
+      dirSpan.textContent = fullPath.slice(0, slashIdx + 1);
+      const baseSpan = document.createElement('span');
+      baseSpan.className = 'ag-path-tip-base';
+      baseSpan.textContent = fullPath.slice(slashIdx + 1);
+      pathTooltip.appendChild(dirSpan);
+      pathTooltip.appendChild(baseSpan);
+    } else {
+      const baseSpan = document.createElement('span');
+      baseSpan.className = 'ag-path-tip-base';
+      baseSpan.textContent = fullPath;
+      pathTooltip.appendChild(baseSpan);
+    }
+
+    pathTooltip.style.left = '0px';
+    pathTooltip.style.top = '0px';
+    pathTooltip.style.bottom = 'auto';
+    pathTooltip.hidden = false;
+
+    const anchorRect = anchorEl.getBoundingClientRect();
+    const tipRect = pathTooltip.getBoundingClientRect();
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const margin = 12;
+    const gap = 6;
+
+    const clampedLeft = Math.max(
+      margin,
+      Math.min(vw - tipRect.width - margin, Math.round(anchorRect.left))
+    );
+    pathTooltip.style.left = `${clampedLeft}px`;
+
+    const spaceAbove = anchorRect.top - gap - margin;
+    if (spaceAbove >= tipRect.height) {
+      pathTooltip.style.top = `${Math.round(anchorRect.top - tipRect.height - gap)}px`;
+      pathTooltip.style.bottom = 'auto';
+    } else {
+      const topBelow = Math.min(vh - tipRect.height - margin, Math.round(anchorRect.bottom + gap));
+      pathTooltip.style.top = `${Math.max(margin, topBelow)}px`;
+      pathTooltip.style.bottom = 'auto';
+    }
   }
 
   function openLightbox(src, alt) {
@@ -587,12 +668,14 @@
     drawer.hidden = !state.expanded;
     syncBackdrop();
     if (state.expanded) {
+      syncPresetBundlesForMode(state.intentModeId);
       autoResizeTextarea();
       setTimeout(() => {
         promptInput.focus();
       }, 0);
     } else {
       hideHoverPreview();
+      hidePathTooltip();
       closeLightbox();
     }
     syncClipboardWatcher();
@@ -616,6 +699,25 @@
     }
   }
 
+  function positionWsPopover() {
+    if (!workspacePopover || !workspaceBtn) return;
+    workspacePopover.style.left = '0px';
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const btnRect = workspaceBtn.getBoundingClientRect();
+    const popRect = workspacePopover.getBoundingClientRect();
+    const margin = 12;
+    const availBelow = Math.floor(vh - btnRect.bottom - 8 - margin);
+    const maxH = Math.max(180, Math.min(420, availBelow));
+    workspacePopover.style.maxHeight = `${maxH}px`;
+    const popW = popRect.width || Math.min(360, Math.floor(vw * 0.88));
+    if (btnRect.left + popW > vw - margin) {
+      const shift = Math.round(btnRect.left + popW - (vw - margin));
+      const clampedShift = Math.min(shift, Math.max(0, Math.round(btnRect.left - margin)));
+      workspacePopover.style.left = `-${clampedShift}px`;
+    }
+  }
+
   function setWsPopoverOpen(open) {
     state.wsPopoverOpen = Boolean(open);
     if (state.wsPopoverOpen && state.previewOpen) {
@@ -626,7 +728,11 @@
     if (workspacePopover) workspacePopover.hidden = !state.wsPopoverOpen;
     if (workspaceBtn) workspaceBtn.setAttribute('aria-expanded', String(state.wsPopoverOpen));
     if (state.wsPopoverOpen) {
+      renderSddWorkspaceHeader();
+      positionWsPopover();
       refreshWorkspaceFiles(wsSearchInput ? wsSearchInput.value : '');
+    } else {
+      hidePathTooltip();
     }
   }
 
@@ -661,18 +767,115 @@
   }
 
   function activeBundleCount() {
-    return (state.workspaceFiles.length > 0 || state.includeGitDiff) ? 1 : 0;
+    return (state.workspaceFiles.length > 0 || state.includeGitDiff || state.selectedBundleKeys.length > 0) ? 1 : 0;
+  }
+
+  function getSddBundlesMap() {
+    const sdd = state.sddStatus;
+    if (!sdd || !sdd.initialized || !sdd.contextBundles || typeof sdd.contextBundles !== 'object') {
+      return {};
+    }
+    return sdd.contextBundles;
+  }
+
+  function syncPresetBundlesForMode(modeId) {
+    const bundles = getSddBundlesMap();
+    const keys = Object.keys(bundles);
+    if (keys.length === 0) return;
+    let added = false;
+    for (const key of keys) {
+      const entry = bundles[key];
+      if (!entry || !Array.isArray(entry.files) || entry.files.length === 0) continue;
+      const defaults = Array.isArray(entry.defaultForPresets) ? entry.defaultForPresets : [];
+      if (!defaults.includes(modeId)) continue;
+      if (state.sentBundleKeys.includes(key)) continue;
+      if (dismissedBundleKeys.has(key)) continue;
+      if (state.selectedBundleKeys.includes(key)) continue;
+      state.selectedBundleKeys.push(key);
+      added = true;
+    }
+    if (added) {
+      renderImages();
+      renderSddWorkspaceHeader();
+      renderWorkspaceSummary();
+    }
+  }
+
+  function renderSddRiskBanner() {
+    if (!wsSddRisk) return;
+    const hitLabels = new Set();
+    for (const item of state.wsCandidates || []) {
+      if (!state.workspaceFiles.includes(item.relPath)) continue;
+      if (!Array.isArray(item.riskTags)) continue;
+      for (const tag of item.riskTags) {
+        if (tag && (tag.category === 'l4Constitution' || tag.category === 'pureCoreDomain')) {
+          hitLabels.add(tag.label || tag.category);
+        }
+      }
+    }
+    if (hitLabels.size > 0) {
+      wsSddRisk.textContent = `⚠️ 勾选含 [${Array.from(hitLabels).join('/')}] 变更，留意纯度守卫`;
+      wsSddRisk.hidden = false;
+    } else {
+      wsSddRisk.hidden = true;
+    }
+  }
+
+  function renderSddWorkspaceHeader() {
+    const sdd = state.sddStatus;
+    const initialized = Boolean(sdd && sdd.initialized);
+    if (wsSddInit) wsSddInit.hidden = initialized;
+    if (wsSddBundles) wsSddBundles.hidden = !initialized;
+    if (!initialized) {
+      if (wsSddRisk) wsSddRisk.hidden = true;
+      return;
+    }
+    renderSddRiskBanner();
+    if (!wsSddBundleRow) return;
+    while (wsSddBundleRow.firstChild) wsSddBundleRow.removeChild(wsSddBundleRow.firstChild);
+    const bundles = getSddBundlesMap();
+    const keys = Object.keys(bundles);
+    for (const key of keys) {
+      const entry = bundles[key];
+      const files = Array.isArray(entry && entry.files) ? entry.files : [];
+      if (files.length === 0) continue;
+      const active = state.selectedBundleKeys.includes(key);
+      const pill = document.createElement('button');
+      pill.type = 'button';
+      pill.className = 'ag-ws-sdd-pill';
+      pill.setAttribute('data-active', String(active));
+      pill.setAttribute('aria-pressed', String(active));
+      pill.title = files.join('\n');
+      const sentMark = state.sentBundleKeys.includes(key) && !active ? ' · 已发' : '';
+      pill.textContent = `${entry.label || key} (${files.length})${active ? ' ✓' : sentMark}`;
+      pill.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (state.selectedBundleKeys.includes(key)) {
+          state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
+          dismissedBundleKeys.add(key);
+        } else {
+          state.selectedBundleKeys.push(key);
+          dismissedBundleKeys.delete(key);
+        }
+        renderSddWorkspaceHeader();
+        renderWorkspaceSummary();
+        renderImages();
+      });
+      wsSddBundleRow.appendChild(pill);
+    }
   }
 
   function renderWorkspaceSummary() {
     if (!wsSummary) return;
     const parts = [];
+    if (state.selectedBundleKeys.length > 0) parts.push(`${state.selectedBundleKeys.length} 规范包`);
     if (state.includeGitDiff) parts.push('Git Diff');
     parts.push(`${state.workspaceFiles.length} 个文件`);
     wsSummary.textContent = `已选 ${parts.join(' + ')}（合并占 1 个槽位）`;
   }
 
   function renderWorkspaceCandidates() {
+    renderSddWorkspaceHeader();
     if (wsSectionLabel) {
       if (state.wsSectionLabel) {
         wsSectionLabel.textContent = state.wsSectionLabel;
@@ -706,6 +909,7 @@
         } else {
           state.workspaceFiles = state.workspaceFiles.filter((p) => p !== item.relPath);
         }
+        renderSddRiskBanner();
         renderWorkspaceSummary();
         renderImages();
       });
@@ -720,11 +924,25 @@
       const pSpan = document.createElement('span');
       pSpan.className = 'ag-ws-file-path';
       pSpan.textContent = item.relPath;
-      pSpan.title = item.relPath;
+      row.appendChild(pSpan);
+      row.addEventListener('mouseenter', () => {
+        if (pSpan.scrollWidth > pSpan.clientWidth + 1) {
+          showPathTooltip(row, item.relPath);
+        }
+      });
+      row.addEventListener('mouseleave', hidePathTooltip);
+      if (Array.isArray(item.riskTags) && item.riskTags.length > 0) {
+        for (const rt of item.riskTags) {
+          const badge = document.createElement('span');
+          badge.className = 'ag-ws-risk-badge';
+          badge.setAttribute('data-category', rt.category || '');
+          badge.textContent = rt.label || rt.category;
+          row.appendChild(badge);
+        }
+      }
       const sSpan = document.createElement('span');
       sSpan.className = 'ag-ws-file-size';
       sSpan.textContent = formatBytes(item.size);
-      row.appendChild(pSpan);
       row.appendChild(sSpan);
       wsFileList.appendChild(row);
     }
@@ -738,6 +956,12 @@
       state.wsSectionTitle = res && res.commitSubject
         ? `${res.label}\n${res.commitSubject}`
         : state.wsSectionLabel;
+      if (res && res.sddStatus && typeof res.sddStatus === 'object') {
+        state.sddStatus = res.sddStatus;
+        if (Array.isArray(res.sddStatus.sentBundleKeys)) {
+          state.sentBundleKeys = res.sddStatus.sentBundleKeys.slice();
+        }
+      }
       renderWorkspaceCandidates();
       renderWorkspaceSummary();
     } catch (err) {
@@ -747,6 +971,36 @@
 
   function renderImages() {
     while (thumbs.firstChild) thumbs.removeChild(thumbs.firstChild);
+
+    // 0. Render selected SDD context bundle chips (removable via ×)
+    const sddBundles = getSddBundlesMap();
+    for (const key of state.selectedBundleKeys) {
+      const entry = sddBundles[key];
+      const files = Array.isArray(entry && entry.files) ? entry.files : [];
+      if (files.length === 0) continue;
+      const chip = document.createElement('div');
+      chip.className = 'ag-file-chip sdd-bundle';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'ag-file-chip-name';
+      nameSpan.textContent = `${entry.label || key} (${files.length})`;
+      nameSpan.title = files.join('\n');
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'ag-file-chip-rm';
+      rm.setAttribute('aria-label', `移除 ${entry.label || key}`);
+      rm.textContent = '×';
+      rm.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
+        dismissedBundleKeys.add(key);
+        renderSddWorkspaceHeader();
+        renderWorkspaceSummary();
+        renderImages();
+      });
+      chip.appendChild(nameSpan);
+      chip.appendChild(rm);
+      thumbs.appendChild(chip);
+    }
 
     // 1. Render workspace bundle chip if files or git diff selected (counts as 1 slot)
     if (state.workspaceFiles.length > 0 || state.includeGitDiff) {
@@ -945,6 +1199,7 @@
     state.intentModeId = modeId;
     renderPills();
     syncDensityButton();
+    syncPresetBundlesForMode(modeId);
     if (state.previewOpen) refreshTranscriptPreview();
     syncClipboardWatcher();
   }
@@ -1182,7 +1437,7 @@
   async function handleSend() {
     if (state.busy) return;
     const text = promptInput.value.trim();
-    const hasBundle = state.workspaceFiles.length > 0 || state.includeGitDiff;
+    const hasBundle = state.workspaceFiles.length > 0 || state.includeGitDiff || state.selectedBundleKeys.length > 0;
     if (!text && state.images.length === 0 && !hasBundle) {
       showToast('请输入诉求、挂载文件/图片或勾选 @项目', 'warn', 3000);
       promptInput.focus();
@@ -1192,8 +1447,19 @@
     const draftImages = state.images.slice();
     const draftWorkspaceFiles = state.workspaceFiles.slice();
     const draftIncludeGitDiff = state.includeGitDiff;
+    const draftSelectedBundleKeys = state.selectedBundleKeys.slice();
+    const draftDismissedBundleKeys = Array.from(dismissedBundleKeys);
     const draftGeminiTool = state.geminiTool;
     const draftSelectedTurnIds = Array.isArray(state.selectedTurnIds) ? state.selectedTurnIds.slice() : null;
+    const sddBundles = getSddBundlesMap();
+    const mergedWorkspaceFiles = draftWorkspaceFiles.slice();
+    for (const key of draftSelectedBundleKeys) {
+      const entry = sddBundles[key];
+      const files = Array.isArray(entry && entry.files) ? entry.files : [];
+      for (const rel of files) {
+        if (!mergedWorkspaceFiles.includes(rel)) mergedWorkspaceFiles.push(rel);
+      }
+    }
     const payloadAttachments = draftImages.map(({ base64, mimeType, name, size, isImage, isVideo }) => ({
       base64, mimeType, name, size, isImage, isVideo,
     }));
@@ -1217,8 +1483,9 @@
         selectedTurnIds: includeContext.checked ? draftSelectedTurnIds : null,
         attachments: payloadAttachments,
         images: payloadAttachments.filter((a) => a.isImage),
-        workspaceFiles: draftWorkspaceFiles,
+        workspaceFiles: mergedWorkspaceFiles,
         includeGitDiff: draftIncludeGitDiff,
+        sentBundleKeys: draftSelectedBundleKeys,
         geminiTool: draftGeminiTool,
         pageUrl: location.href,
       });
@@ -1228,9 +1495,11 @@
       state.images = [];
       state.workspaceFiles = [];
       state.includeGitDiff = false;
+      state.selectedBundleKeys = [];
       state.geminiTool = '';
       state.selectedTurnIds = null;
       expandedTurnIds.clear();
+      dismissedBundleKeys.clear();
       state.previewOpen = false;
       previewBox.hidden = true;
       dismissedHashes.clear();
@@ -1238,6 +1507,7 @@
       if (gitDiffCheck) gitDiffCheck.checked = false;
       syncContextControls();
       syncToolButtons();
+      renderSddWorkspaceHeader();
       renderWorkspaceSummary();
       renderImages();
       sendLabel.textContent = '✅ 已发送';
@@ -1249,11 +1519,15 @@
       state.images = draftImages;
       state.workspaceFiles = draftWorkspaceFiles;
       state.includeGitDiff = draftIncludeGitDiff;
+      state.selectedBundleKeys = draftSelectedBundleKeys;
+      dismissedBundleKeys.clear();
+      for (const k of draftDismissedBundleKeys) dismissedBundleKeys.add(k);
       state.geminiTool = draftGeminiTool;
       state.selectedTurnIds = draftSelectedTurnIds;
       if (gitDiffCheck) gitDiffCheck.checked = draftIncludeGitDiff;
       syncContextControls();
       syncToolButtons();
+      renderSddWorkspaceHeader();
       renderWorkspaceSummary();
       renderImages();
       sendLabel.textContent = '❌ 发送失败';
@@ -1423,10 +1697,41 @@
       }, 150);
     });
   }
+  if (wsSddInitBtn) {
+    wsSddInitBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      setWsPopoverOpen(false);
+      selectIntentMode('architecture');
+      showToast('⏳ 正在嗅探仓库结构并打包元宪章蓝图…', 'info', 0);
+      try {
+        const res = await rpc('prepareSddInit', { pageUrl: location.href });
+        if (res && res.base64) {
+          addImageObject({
+            base64: res.base64,
+            mimeType: res.mimeType || 'text/markdown',
+            name: res.filename || res.name || 'sdd-init-context.md',
+            size: res.size || 0,
+            isImage: false,
+            isVideo: false,
+          });
+        }
+        if (!promptInput.value.trim() && res && res.recommendedPrompt) {
+          promptInput.value = res.recommendedPrompt;
+          autoResizeTextarea();
+        }
+        showToast('✅ 已挂载宪章蓝图与仓库指纹，确认后按 ⌘↵ 发送', 'success', 4000);
+        promptInput.focus();
+      } catch (err) {
+        showToast(`准备宪章初始化包失败: ${err.message || err}`, 'error', 5000);
+      }
+    });
+  }
   if (wsClearBtn) {
     wsClearBtn.addEventListener('click', () => {
       state.workspaceFiles = [];
       state.includeGitDiff = false;
+      for (const key of state.selectedBundleKeys) dismissedBundleKeys.add(key);
+      state.selectedBundleKeys = [];
       if (gitDiffCheck) gitDiffCheck.checked = false;
       renderWorkspaceCandidates();
       renderWorkspaceSummary();
@@ -1629,9 +1934,18 @@
     });
   }
 
+  if (wsFileList) {
+    wsFileList.addEventListener('scroll', hidePathTooltip, { passive: true });
+  }
   document.addEventListener('visibilitychange', syncClipboardWatcher);
-  window.addEventListener('scroll', hideHoverPreview, { capture: true, passive: true });
-  window.addEventListener('resize', hideHoverPreview, { passive: true });
+  window.addEventListener('scroll', () => {
+    hideHoverPreview();
+    hidePathTooltip();
+  }, { capture: true, passive: true });
+  window.addEventListener('resize', () => {
+    hideHoverPreview();
+    hidePathTooltip();
+  }, { passive: true });
 
   window.addEventListener(
     'keydown',

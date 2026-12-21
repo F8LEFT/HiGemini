@@ -417,3 +417,45 @@ test('classifyTurnTag assigns priority semantic tags and extracts handoff topics
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('classifyTurnTag prioritizes debug over gate and protects red-line/escalation turns from trivial stripping', () => {
+  const keywords = {
+    domainRedLines: ['noDefaults', 'filing_date'],
+    l3L4Escalation: ['breaking change', '修改契约'],
+    gateCommands: ['npm test', 'pytest', 'make lint'],
+  };
+
+  // Passing gate run -> gate (non-trivial)
+  const gatePass = classifyTurnTag('跑一下 npm test', {
+    assistantText: '全部通过：72/72 pass, fail 0',
+    monitoredKeywords: keywords,
+  });
+  assert.deepEqual(gatePass, { tag: { type: 'gate', label: '门禁' }, isTrivial: false });
+
+  // Failing gate run -> debug takes priority over gate!
+  const gateFail = classifyTurnTag('跑一下 npm test', {
+    assistantText: 'AssertionError: expected true to equal false, fail 1',
+    monitoredKeywords: keywords,
+  });
+  assert.deepEqual(gateFail, { tag: { type: 'debug', label: '排错' }, isTrivial: false });
+
+  // Short commit/confirm mentioning domain red line -> keeps tag but forces isTrivial: false
+  const redLineConfirm = classifyTurnTag('确认', {
+    assistantText: '已保留 noDefaults: true 避免篡改主题',
+    monitoredKeywords: keywords,
+  });
+  assert.deepEqual(redLineConfirm, { tag: { type: 'confirm', label: '确认' }, isTrivial: false });
+
+  const escalationCommit = classifyTurnTag('提交代码', {
+    assistantText: '本次涉及修改契约，请留意下游 SDK',
+    monitoredKeywords: keywords,
+  });
+  assert.deepEqual(escalationCommit, { tag: { type: 'commit', label: '提交' }, isTrivial: false });
+
+  // Ordinary commit without red lines stays trivial
+  const normalCommit = classifyTurnTag('提交代码', {
+    assistantText: '已提交 docs/README.md',
+    monitoredKeywords: keywords,
+  });
+  assert.deepEqual(normalCommit, { tag: { type: 'commit', label: '提交' }, isTrivial: true });
+});

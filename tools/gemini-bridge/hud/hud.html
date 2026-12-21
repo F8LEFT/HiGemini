@@ -115,6 +115,14 @@
         <div class="ag-ws-wrap">
           <button type="button" class="ag-chip-btn" id="ag-workspace-btn" aria-expanded="false" title="快速勾选工作区源码文件或未提交 Git Diff（自动合并为 1 个附件）">@ 项目</button>
           <div class="ag-ws-popover" id="ag-workspace-popover" hidden="hidden">
+            <div class="ag-ws-sdd-init" id="ag-ws-sdd-init" hidden="hidden">
+              <span class="ag-ws-sdd-init-text">🏛️ 当前工作区尚未配置 SDD 工程宪章</span>
+              <button type="button" class="ag-ws-sdd-init-btn" id="ag-ws-sdd-init-btn">嗅探并初始化 ▸</button>
+            </div>
+            <div class="ag-ws-sdd-bundles" id="ag-ws-sdd-bundles" hidden="hidden">
+              <div class="ag-ws-sdd-risk" id="ag-ws-sdd-risk" hidden="hidden"></div>
+              <div class="ag-ws-sdd-bundle-row" id="ag-ws-sdd-bundle-row"></div>
+            </div>
             <label class="ag-ws-diff-row">
               <input type="checkbox" id="ag-git-diff-check" />
               <span>⚡ 附带当前 Git Diff (未提交变更)</span>
@@ -148,6 +156,9 @@
   <div class="ag-thumb-preview" id="ag-thumb-preview" hidden="hidden">
     <img id="ag-thumb-preview-img" alt="图片预览" />
   </div>
+
+  <!-- 视口级长文件路径悬停完整展示 -->
+  <div class="ag-path-tooltip" id="ag-path-tooltip" hidden="hidden" role="tooltip"></div>
 
   <!-- 点击高清大图灯箱 -->
   <div class="ag-lightbox" id="ag-lightbox" hidden="hidden" role="dialog" aria-modal="true" aria-label="高清大图预览">

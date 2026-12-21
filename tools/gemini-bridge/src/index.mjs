@@ -41,7 +41,7 @@ import { harvestLatestResponse } from './gemini-harvester.mjs';
 import { deliverHandoff } from './antigravity-injector.mjs';
 import { listSmartWorkspaceFiles } from './workspace-bundler.mjs';
 import { classifyChangedFilesByManifest, loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
-import { buildSddInitPayload } from './repo-inspector.mjs';
+import { createSddInitAttachmentFile, buildSddInitPayload } from './repo-inspector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -229,9 +229,38 @@ function resolveSessionForPage(defaultWorkspaceRoot, page, explicitUrl = '', ope
   };
 }
 
+const RISK_CATEGORY_LABELS = {
+  l4Constitution: 'L4宪章',
+  pureCoreDomain: '核心域',
+  contracts: '契约',
+  migrations: '迁移',
+};
+
+function buildHudSddSummary(targetWsRoot, sentBundleKeys = []) {
+  const loaded = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
+  const manifest = loaded.manifest;
+  return {
+    initialized: loaded.initialized,
+    workspaceRoot: targetWsRoot,
+    manifestPath: loaded.manifestPath,
+    projectName: manifest?.projectName || path.basename(targetWsRoot || ''),
+    archetype: manifest?.archetype || '',
+    stackSummary: manifest?.stackSummary || '',
+    contextBundles: manifest?.contextBundles || {},
+    uiPrototype: manifest?.uiPrototype || null,
+    monitoredKeywords: manifest?.monitoredKeywords || null,
+    executionWorkflow: manifest?.executionWorkflow || null,
+    sentBundleKeys: Array.isArray(sentBundleKeys) ? sentBundleKeys : [],
+    warnings: loaded.warnings || [],
+    errors: loaded.errors || [],
+  };
+}
+
 function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, explicitUrl = '', openPages = []) {
   const liveHint = getLiveAntigravityConversation(runtime);
   const resolved = resolveSessionForPage(defaultWorkspaceRoot, page, explicitUrl, openPages, liveHint);
+  const targetWsRoot = resolved.workspaceRoot || defaultWorkspaceRoot;
+  const sentBundleKeys = Array.isArray(resolved.binding?.sentBundleKeys) ? resolved.binding.sentBundleKeys : [];
   // Strict isolation in Mode A: side-pane tabs only know their own owning conversationId.
   const availableSessions = runtime.mode === 'A'
     ? []
@@ -247,10 +276,12 @@ function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, expli
     modeLabel: runtime.modeLabel,
     conversationId: resolved.conversationId,
     shortConversationId: shortId(resolved.conversationId, 6),
-    workspaceRoot: resolved.workspaceRoot || defaultWorkspaceRoot,
+    workspaceRoot: targetWsRoot,
     workspaceName: resolved.workspaceName || path.basename(defaultWorkspaceRoot),
     boundUrl: resolved.binding?.url || '',
     boundChatId: resolved.binding?.chatId || '',
+    sentBundleKeys,
+    sddStatus: buildHudSddSummary(targetWsRoot, sentBundleKeys),
     isLockedToPage: Boolean(resolved.isLockedToPage),
     availableSessions,
     defaultTurns: config.transcript?.defaultTurns ?? 3,
@@ -371,7 +402,7 @@ export async function startBridge(options = {}) {
     }
   };
 
-  const buildSddStatus = (targetWsRoot, { includeInitPayload = false, changedFiles = null } = {}) => {
+  const buildSddStatus = (targetWsRoot, { includeInitPayload = false, changedFiles = null, sentBundleKeys = [] } = {}) => {
     const loaded = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
     const manifest = loaded.manifest;
     const changedRisk = loaded.initialized && Array.isArray(changedFiles)
@@ -388,6 +419,7 @@ export async function startBridge(options = {}) {
       uiPrototype: manifest?.uiPrototype || null,
       monitoredKeywords: manifest?.monitoredKeywords || null,
       executionWorkflow: manifest?.executionWorkflow || null,
+      sentBundleKeys: Array.isArray(sentBundleKeys) ? sentBundleKeys : [],
       warnings: loaded.warnings || [],
       errors: loaded.errors || [],
       changedRisk,
@@ -499,24 +531,52 @@ export async function startBridge(options = {}) {
     getSddStatus: async ({ page, data }) => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      const sentBundleKeys = Array.isArray(resolved.binding?.sentBundleKeys) ? resolved.binding.sentBundleKeys : [];
       return buildSddStatus(targetWsRoot, {
         includeInitPayload: Boolean(data?.includeInitPayload),
         changedFiles: Array.isArray(data?.changedFiles) ? data.changedFiles : null,
+        sentBundleKeys,
       });
+    },
+
+    prepareSddInit: async ({ page, data }) => {
+      const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
+      const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      return createSddInitAttachmentFile(targetWsRoot);
     },
 
     listWorkspaceFiles: async ({ page, data }) => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      const sentBundleKeys = Array.isArray(resolved.binding?.sentBundleKeys) ? resolved.binding.sentBundleKeys : [];
       const res = await listSmartWorkspaceFiles(targetWsRoot, {
         query: data?.query || '',
         limit: 50,
       });
       if (res && typeof res === 'object' && !Array.isArray(res) && Array.isArray(res.files)) {
         const changedPaths = res.files.map((f) => f?.relPath || f?.path || f).filter((p) => typeof p === 'string' && p.length > 0);
+        const sddStatus = buildSddStatus(targetWsRoot, { changedFiles: changedPaths, sentBundleKeys });
+        const tagsByFile = new Map();
+        if (sddStatus.changedRisk?.matchedRules) {
+          for (const rule of sddStatus.changedRisk.matchedRules) {
+            const label = RISK_CATEGORY_LABELS[rule.category] || rule.category;
+            if (!tagsByFile.has(rule.file)) tagsByFile.set(rule.file, []);
+            const arr = tagsByFile.get(rule.file);
+            if (!arr.some((t) => t.category === rule.category)) {
+              arr.push({ category: rule.category, label });
+            }
+          }
+        }
+        const annotatedFiles = res.files.map((f) => {
+          if (!f || typeof f !== 'object') return f;
+          const rel = f.relPath || f.path || '';
+          const riskTags = tagsByFile.get(rel) || [];
+          return riskTags.length > 0 ? { ...f, riskTags } : f;
+        });
         return {
           ...res,
-          sddStatus: buildSddStatus(targetWsRoot, { changedFiles: changedPaths }),
+          files: annotatedFiles,
+          sddStatus,
         };
       }
       return res;
@@ -533,10 +593,12 @@ export async function startBridge(options = {}) {
       if (!resolved.transcriptPath) {
         return { summary: '', turnCount: 0, candidates: [], contextAsFileThreshold };
       }
+      const loadedSdd = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: false });
       const parserOpts = {
         transcriptConfig: config.transcript,
         intentModeId: data?.intentModeId || 'planning',
         density: data?.contextDensity || 'auto',
+        monitoredKeywords: loadedSdd.initialized ? (loadedSdd.manifest?.monitoredKeywords || null) : null,
       };
       const candidates = listRecentTurnCandidates(resolved.transcriptPath, {
         ...parserOpts,
@@ -1072,6 +1134,20 @@ export async function startBridge(options = {}) {
         lastActiveConversationId: globalState.lastActiveConversationId || activeSession?.conversationId || '',
         startedAt,
       });
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/api/sdd/prepare-init') {
+      try {
+        const body = await readRequestJsonBody(req);
+        const targetWsRoot = typeof body?.workspaceRoot === 'string' && body.workspaceRoot.trim()
+          ? path.resolve(body.workspaceRoot.trim())
+          : workspaceRoot;
+        const result = createSddInitAttachmentFile(targetWsRoot);
+        sendJson(200, { ok: true, ...result });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err?.message || String(err) });
+      }
       return;
     }
 
