@@ -40,6 +40,8 @@ import { sendToGemini } from './gemini-sender.mjs';
 import { harvestLatestResponse } from './gemini-harvester.mjs';
 import { deliverHandoff } from './antigravity-injector.mjs';
 import { listSmartWorkspaceFiles } from './workspace-bundler.mjs';
+import { classifyChangedFilesByManifest, loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
+import { buildSddInitPayload } from './repo-inspector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -369,6 +371,30 @@ export async function startBridge(options = {}) {
     }
   };
 
+  const buildSddStatus = (targetWsRoot, { includeInitPayload = false, changedFiles = null } = {}) => {
+    const loaded = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
+    const manifest = loaded.manifest;
+    const changedRisk = loaded.initialized && Array.isArray(changedFiles)
+      ? classifyChangedFilesByManifest(changedFiles, manifest)
+      : null;
+    return {
+      initialized: loaded.initialized,
+      workspaceRoot: targetWsRoot,
+      manifestPath: loaded.manifestPath,
+      projectName: manifest?.projectName || path.basename(targetWsRoot || ''),
+      archetype: manifest?.archetype || '',
+      stackSummary: manifest?.stackSummary || '',
+      contextBundles: manifest?.contextBundles || {},
+      uiPrototype: manifest?.uiPrototype || null,
+      monitoredKeywords: manifest?.monitoredKeywords || null,
+      executionWorkflow: manifest?.executionWorkflow || null,
+      warnings: loaded.warnings || [],
+      errors: loaded.errors || [],
+      changedRisk,
+      initPayload: includeInitPayload ? buildSddInitPayload(targetWsRoot) : null,
+    };
+  };
+
   const handlers = {
     getState: async ({ page, data }) => getInitialState(page, data?.pageUrl || ''),
 
@@ -470,12 +496,30 @@ export async function startBridge(options = {}) {
       return readClipboardSnapshot();
     },
 
+    getSddStatus: async ({ page, data }) => {
+      const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
+      const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      return buildSddStatus(targetWsRoot, {
+        includeInitPayload: Boolean(data?.includeInitPayload),
+        changedFiles: Array.isArray(data?.changedFiles) ? data.changedFiles : null,
+      });
+    },
+
     listWorkspaceFiles: async ({ page, data }) => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
-      return listSmartWorkspaceFiles(resolved.workspaceRoot || workspaceRoot, {
+      const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      const res = await listSmartWorkspaceFiles(targetWsRoot, {
         query: data?.query || '',
         limit: 50,
       });
+      if (res && typeof res === 'object' && !Array.isArray(res) && Array.isArray(res.files)) {
+        const changedPaths = res.files.map((f) => f?.relPath || f?.path || f).filter((p) => typeof p === 'string' && p.length > 0);
+        return {
+          ...res,
+          sddStatus: buildSddStatus(targetWsRoot, { changedFiles: changedPaths }),
+        };
+      }
+      return res;
     },
 
     getTranscriptPreview: async ({ page, data }) => {
@@ -997,7 +1041,20 @@ export async function startBridge(options = {}) {
       res.writeHead(code, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(body));
     };
-    const reqPath = (req.url || '/').split('?')[0];
+    const parsedUrl = new URL(req.url || '/', 'http://127.0.0.1');
+    const reqPath = parsedUrl.pathname;
+
+    if (req.method === 'GET' && reqPath === '/sdd-status') {
+      const wsParam = parsedUrl.searchParams.get('workspace');
+      const targetWsRoot = wsParam ? path.resolve(wsParam) : workspaceRoot;
+      const includeInitPayload = parsedUrl.searchParams.get('includeInitPayload') === '1'
+        || parsedUrl.searchParams.get('includeInitPayload') === 'true';
+      sendJson(200, {
+        ok: true,
+        ...buildSddStatus(targetWsRoot, { includeInitPayload }),
+      });
+      return;
+    }
 
     if (req.method === 'GET' && reqPath === '/health') {
       const globalState = readGlobalSessions();
