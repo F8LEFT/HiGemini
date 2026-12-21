@@ -147,3 +147,58 @@ test('createPageOperationGuard prevents concurrent ops on the same page while is
   assert.equal(guard.getActiveOp(pageA), null);
   assert.equal(await guard.runExclusive(pageA, 'send', async () => 'ok-after-error'), 'ok-after-error');
 });
+
+test('plugin/hi-gemini contracts, JSON manifests, entry scripts, and skills are valid and present', () => {
+  const pluginRoot = path.join(repoRoot, 'plugin/hi-gemini');
+  const readJson = (rel) => JSON.parse(fs.readFileSync(path.join(pluginRoot, rel), 'utf8'));
+
+  const pluginJson = readJson('plugin.json');
+  assert.equal(pluginJson.name, 'hi-gemini');
+  assert.ok(typeof pluginJson.version === 'string' && pluginJson.version.length > 0);
+
+  const hooksJson = readJson('hooks.json');
+  const syncGroup = hooksJson['hi-gemini-session-sync'];
+  assert.ok(syncGroup && typeof syncGroup === 'object' && !Array.isArray(syncGroup));
+  assert.ok(Array.isArray(syncGroup.SessionStart) && syncGroup.SessionStart.length > 0);
+  assert.ok(Array.isArray(syncGroup.PreInvocation) && syncGroup.PreInvocation.length > 0);
+  assert.ok(Array.isArray(syncGroup.Stop) && syncGroup.Stop.length > 0);
+
+  const mcpJson = readJson('mcp_config.json');
+  assert.ok(mcpJson.mcpServers?.['hi-gemini'] && typeof mcpJson.mcpServers['hi-gemini'] === 'object');
+
+  const requiredFiles = [
+    'hooks/sync_session.mjs',
+    'bin/run-hook.sh',
+    'bin/start-mcp-app.sh',
+    'skills/hi-gemini/SKILL.md',
+    'skills/apply-gemini/SKILL.md',
+  ];
+  for (const rel of requiredFiles) {
+    assert.ok(fs.existsSync(path.join(pluginRoot, rel)), `Expected plugin file to exist: plugin/hi-gemini/${rel}`);
+  }
+});
+
+test('version declarations stay aligned across plugin shell, bridge runtime, MCP App, and README', () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(bridgeRoot, 'package.json'), 'utf8'));
+  const expected = pkg.version;
+  assert.ok(typeof expected === 'string' && /^\d+\.\d+\.\d+/.test(expected));
+
+  const pluginJson = JSON.parse(fs.readFileSync(path.join(repoRoot, 'plugin/hi-gemini/plugin.json'), 'utf8'));
+  assert.equal(pluginJson.version, expected, 'plugin/hi-gemini/plugin.json version drift');
+
+  const lock = JSON.parse(fs.readFileSync(path.join(bridgeRoot, 'package-lock.json'), 'utf8'));
+  assert.equal(lock.version, expected, 'package-lock.json root version drift');
+  assert.equal(lock.packages?.['']?.version, expected, 'package-lock.json packages[""] version drift');
+
+  const serverSrc = fs.readFileSync(path.join(bridgeRoot, 'src/mcp-app-server.mjs'), 'utf8');
+  assert.ok(serverSrc.includes(`version: '${expected}'`), `src/mcp-app-server.mjs missing version: '${expected}'`);
+
+  const clientSrc = fs.readFileSync(path.join(bridgeRoot, 'mcp-app/client.mjs'), 'utf8');
+  assert.ok(clientSrc.includes(`version: '${expected}'`), `mcp-app/client.mjs missing version: '${expected}'`);
+
+  const launcherClientSrc = fs.readFileSync(path.join(bridgeRoot, 'mcp-app/launcher-client.mjs'), 'utf8');
+  assert.ok(launcherClientSrc.includes(`version: '${expected}'`), `mcp-app/launcher-client.mjs missing version: '${expected}'`);
+
+  const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
+  assert.ok(readme.includes(`version-${expected}-`), `README.md badge missing version-${expected}-`);
+});

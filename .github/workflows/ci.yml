@@ -27,11 +27,14 @@ jobs:
         working-directory: tools/gemini-bridge
         run: npm run build:mcp-app
 
-      - name: Run syntax check on core & HUD scripts
-        working-directory: tools/gemini-bridge
+      - name: Run syntax check on core, HUD, plugin hooks & shell scripts
         run: |
-          node --check hud/hud.js
-          for f in src/*.mjs; do node --check "$f"; done
+          node --check tools/gemini-bridge/hud/hud.js
+          for f in tools/gemini-bridge/src/*.mjs; do node --check "$f"; done
+          node --check plugin/hi-gemini/hooks/sync_session.mjs
+          bash -n plugin/hi-gemini/bin/run-hook.sh
+          bash -n plugin/hi-gemini/bin/start-mcp-app.sh
+          bash -n scripts/doctor.sh
 
       - name: Run unit & architectural guardrail tests
         working-directory: tools/gemini-bridge

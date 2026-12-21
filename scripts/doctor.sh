@@ -41,8 +41,32 @@ else
   warn "SDD governance files incomplete" "Verify AGENTS.md and .agents/sdd-manifest.json"
 fi
 
-if [ -d "$HOME/.gemini/config/plugins/hi-gemini" ]; then
-  ok "Global plugin installed (~/.gemini/config/plugins/hi-gemini)"
+PLUGIN_SRC="plugin/hi-gemini"
+PLUGIN_DST="$HOME/.gemini/config/plugins/hi-gemini"
+PLUGIN_CORE_FILES=(
+  "plugin.json"
+  "hooks.json"
+  "mcp_config.json"
+  "hooks/sync_session.mjs"
+  "bin/run-hook.sh"
+  "bin/start-mcp-app.sh"
+  "skills/hi-gemini/SKILL.md"
+  "skills/apply-gemini/SKILL.md"
+)
+
+if [ -d "$PLUGIN_DST" ]; then
+  drifted=()
+  for rel in "${PLUGIN_CORE_FILES[@]}"; do
+    if [ ! -f "$PLUGIN_DST/$rel" ] || ! cmp -s "$PLUGIN_SRC/$rel" "$PLUGIN_DST/$rel"; then
+      drifted+=("$rel")
+    fi
+  done
+  if [ "${#drifted[@]}" -eq 0 ]; then
+    plugin_ver="$(node -e "console.log(require('./plugin/hi-gemini/plugin.json').version)" 2>/dev/null || echo "unknown")"
+    ok "Global plugin synced with repo plugin/hi-gemini (v$plugin_ver)"
+  else
+    warn "Global plugin out of sync (${drifted[*]})" "Run: npm --prefix tools/gemini-bridge run install:plugin"
+  fi
 else
   warn "Global plugin not installed" "Run: npm --prefix tools/gemini-bridge run install:plugin"
 fi
