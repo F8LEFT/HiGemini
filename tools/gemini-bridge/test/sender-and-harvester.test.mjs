@@ -4,8 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, extractGeminiChatId, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
-import { htmlToGfmMarkdown, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { extractCanvasFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
   appendBridgeLog,
@@ -426,4 +426,330 @@ test('buildManifestGuidanceSuffix and buildPrompt weave Canvas prototype specs a
   // Disabled UI prototype omits Canvas clause cleanly
   const disabledManifest = { ...manifest, uiPrototype: { ...manifest.uiPrototype, enabled: false } };
   assert.equal(buildManifestGuidanceSuffix({ intentModeId: 'ui_review', geminiTool: 'canvas', manifest: disabledManifest }), '');
+});
+
+test('activateGeminiTool expands More tools submenu on hover, clicks menuitemcheckbox Canvas, and skips toggle when already checked', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+
+  const createMockGeminiPage = ({ initialCanvasChecked = 'false', expandOn = 'hover' } = {}) => {
+    const state = {
+      menuOpen: false,
+      submenuOpen: false,
+      canvasChecked: initialCanvasChecked,
+      events: [],
+    };
+
+    const makeLocator = (selector) => {
+      const isVisible = () => {
+        if (selector === "button[aria-label*='Upload & tools']") return true;
+        if (state.menuOpen && /More tools/.test(selector) && /menuitem|button/.test(selector)) return true;
+        if (
+          state.submenuOpen
+          && /Canvas/.test(selector)
+          && selector.includes('menuitemcheckbox')
+        ) {
+          return true;
+        }
+        return false;
+      };
+      return {
+        first() { return this; },
+        async count() { return isVisible() ? 1 : 0; },
+        async isVisible() { return isVisible(); },
+        async hover() {
+          state.events.push(`hover:${selector}`);
+          if (expandOn === 'hover' && state.menuOpen && /More tools/.test(selector)) {
+            state.submenuOpen = true;
+          }
+        },
+        async click() {
+          state.events.push(`click:${selector}`);
+          if (selector === "button[aria-label*='Upload & tools']") {
+            state.menuOpen = true;
+          } else if (/More tools/.test(selector) && expandOn === 'click') {
+            state.submenuOpen = true;
+          } else if (/Canvas/.test(selector) && state.submenuOpen) {
+            state.canvasChecked = state.canvasChecked === 'true' ? 'false' : 'true';
+            state.menuOpen = false;
+            state.submenuOpen = false;
+          }
+        },
+        async evaluate(fn) {
+          const fakeEl = {
+            getAttribute(name) {
+              if (/Canvas/.test(selector) && name === 'aria-checked') return state.canvasChecked;
+              return null;
+            },
+            click() {
+              state.events.push(`eval-click:${selector}`);
+              if (/Canvas/.test(selector) && state.submenuOpen) {
+                state.canvasChecked = state.canvasChecked === 'true' ? 'false' : 'true';
+              }
+            },
+          };
+          return fn(fakeEl);
+        },
+      };
+    };
+
+    const page = {
+      locator: (sel) => makeLocator(sel),
+      keyboard: {
+        async press(key) {
+          state.events.push(`press:${key}`);
+          if (key === 'Escape') {
+            if (state.submenuOpen) state.submenuOpen = false;
+            else state.menuOpen = false;
+          }
+        },
+      },
+    };
+    return { page, state };
+  };
+
+  // Case A: Canvas inside More tools submenu (hover to expand), unchecked -> clicks Canvas
+  const caseA = createMockGeminiPage({ initialCanvasChecked: 'false', expandOn: 'hover' });
+  const okA = await activateGeminiTool(caseA.page, 'canvas', selectors);
+  assert.equal(okA, true);
+  assert.equal(caseA.state.canvasChecked, 'true');
+  assert.ok(caseA.state.events.some((e) => e.startsWith('hover:') && e.includes('More tools')));
+  assert.ok(caseA.state.events.some((e) => e.startsWith('click:') && e.includes('Canvas')));
+
+  // Case B: Canvas already checked -> returns true WITHOUT toggling it off, presses Escape to close menu
+  const caseB = createMockGeminiPage({ initialCanvasChecked: 'true', expandOn: 'hover' });
+  const okB = await activateGeminiTool(caseB.page, 'canvas', selectors);
+  assert.equal(okB, true);
+  assert.equal(caseB.state.canvasChecked, 'true');
+  assert.equal(caseB.state.events.some((e) => e.includes('click:') && e.includes('Canvas')), false);
+  assert.ok(caseB.state.events.includes('press:Escape'));
+});
+
+test('extractCanvasFromDom harvests inline-preview via Monaco models and selectors strip inline Canvas noise', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(selectors.gemini.responseNoise.includes('inline-preview'));
+  assert.ok(selectors.gemini.responseNoise.includes('immersive-entry-chip'));
+  assert.ok(selectors.gemini.canvasPanel.includes('inline-preview'));
+  assert.ok(selectors.gemini.canvasTitle.includes('.title-container .title'));
+
+  // Pure extension inference helper
+  assert.equal(inferCanvasExtension({ title: 'demo.tsx', langId: 'javascript', isCode: true, rawText: '' }), 'tsx');
+  assert.equal(inferCanvasExtension({ title: 'Hi Gemini Canvas Smoke Test', langId: 'html', isCode: true, rawText: '' }), 'html');
+  assert.equal(inferCanvasExtension({ title: 'Component', langId: 'typescript', isCode: true, rawText: '' }), 'ts');
+  assert.equal(inferCanvasExtension({ title: 'Script', langId: 'javascript', isCode: true, rawText: '' }), 'js');
+  assert.equal(inferCanvasExtension({ title: 'Styles', langId: 'css', isCode: true, rawText: '' }), 'css');
+  assert.equal(inferCanvasExtension({ title: 'Tool', langId: 'python', isCode: true, rawText: '' }), 'py');
+  assert.equal(inferCanvasExtension({ title: 'Spec', langId: 'markdown', isCode: false, rawText: '' }), 'md');
+  assert.equal(inferCanvasExtension({ title: 'Smoke', isCode: true, rawText: '<!DOCTYPE html><html></html>' }), 'html');
+
+  // Simulate inline-preview with hidden <xap-code-editor> and live window.monaco model
+  const htmlCode = '<!DOCTYPE html>\n<html><body>Hi Gemini Canvas Smoke Test</body></html>';
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    const fakeTitleEl = { textContent: 'Hi Gemini Canvas Smoke Test', value: undefined };
+    const fakeHiddenEditor = {
+      tagName: 'XAP-CODE-EDITOR',
+      className: 'code-content hidden',
+      innerText: '<Loading...',
+      innerHTML: '',
+    };
+    const fakePanel = {
+      tagName: 'INLINE-PREVIEW',
+      className: 'ng-star-inserted',
+      getBoundingClientRect: () => ({ width: 612, height: 808 }),
+      querySelector: (sel) => {
+        if (sel === '.title-container .title') return fakeTitleEl;
+        if (sel === 'xap-code-editor') return fakeHiddenEditor;
+        return null;
+      },
+    };
+    globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    globalThis.document = {
+      querySelectorAll: (sel) => (sel === 'inline-preview' ? [fakePanel] : []),
+      querySelector: () => null,
+    };
+    globalThis.window = {
+      monaco: {
+        editor: {
+          getModels: () => [
+            { getValue: () => htmlCode, getLanguageId: () => 'html' },
+          ],
+        },
+      },
+    };
+    const mockPage = {
+      evaluate: async (fn, arg) => fn(arg),
+    };
+    const extracted = await extractCanvasFromDom(mockPage, selectors);
+    assert.ok(extracted);
+    assert.equal(extracted.title, 'Hi Gemini Canvas Smoke Test');
+    assert.equal(extracted.ext, 'html');
+    assert.equal(extracted.isCode, true);
+    assert.equal(extracted.rawText, htmlCode);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});
+
+test('deactivateActiveGeminiTools clears sticky tool chips and respects keepTool', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(Array.isArray(selectors.gemini.activeToolCloseButton));
+  assert.ok(selectors.gemini.activeToolCloseButton.includes("toolbox-drawer button[aria-label*='close' i]"));
+
+  const createMockChipPage = (initialChips) => {
+    let chips = [...initialChips];
+    const clicked = [];
+    const page = {
+      locator: (sel) => {
+        const matches = () => {
+          if (!/toolbox-drawer/.test(sel)) return [];
+          return chips.map((chip, idx) => ({ chip, idx }));
+        };
+        return {
+          async count() { return matches().length; },
+          nth(i) {
+            return {
+              async isVisible() { return Boolean(matches()[i]); },
+              async evaluate(fn) {
+                const entry = matches()[i];
+                if (!entry) return '';
+                const fakeEl = {
+                  getAttribute: (name) => (name === 'aria-label' ? entry.chip.ariaLabel : null),
+                  closest: () => ({ textContent: entry.chip.label }),
+                  click: () => {
+                    clicked.push(entry.chip.ariaLabel);
+                    chips = chips.filter((c) => c !== entry.chip);
+                  },
+                };
+                return fn(fakeEl);
+              },
+              async click() {
+                const entry = matches()[i];
+                if (!entry) return;
+                clicked.push(entry.chip.ariaLabel);
+                chips = chips.filter((c) => c !== entry.chip);
+              },
+            };
+          },
+          first() { return this.nth(0); },
+        };
+      },
+    };
+    return { page, clicked, remaining: () => chips };
+  };
+
+  // Clears Canvas when no keepTool specified
+  const p1 = createMockChipPage([{ label: 'Canvas', ariaLabel: 'close Canvas' }]);
+  const cleared1 = await deactivateActiveGeminiTools(p1.page, selectors);
+  assert.equal(cleared1, 1);
+  assert.deepEqual(p1.clicked, ['close Canvas']);
+  assert.equal(p1.remaining().length, 0);
+
+  // Immediately returns 0 when no sticky chips exist
+  const clearedEmpty = await deactivateActiveGeminiTools(p1.page, selectors);
+  assert.equal(clearedEmpty, 0);
+
+  // Respects keepTool: closes Deep research while keeping Canvas
+  const p2 = createMockChipPage([
+    { label: 'Canvas', ariaLabel: 'close Canvas' },
+    { label: 'Deep research', ariaLabel: 'close Deep research' },
+  ]);
+  const cleared2 = await deactivateActiveGeminiTools(p2.page, selectors, { keepTool: 'canvas' });
+  assert.equal(cleared2, 1);
+  assert.deepEqual(p2.clicked, ['close Deep research']);
+  assert.deepEqual(p2.remaining().map((c) => c.label), ['Canvas']);
+});
+
+test('extractCanvasFromDom clicks Code tab to lazy-load Monaco when Preview mode has no models yet, then restores Preview', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(Array.isArray(selectors.gemini.canvasCodeTabButton));
+  assert.ok(Array.isArray(selectors.gemini.canvasPreviewTabButton));
+  assert.ok(selectors.gemini.canvasContent.includes('.view-lines'));
+
+  const htmlCode = '<!DOCTYPE html>\n<html><body>Lazy Monaco Smoke Test</body></html>';
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    const events = [];
+    const fakeTitleEl = { textContent: 'Hi Gemini Canvas Smoke Test', value: undefined };
+    const fakeHiddenEditor = {
+      tagName: 'XAP-CODE-EDITOR',
+      className: 'code-content hidden',
+      innerText: '<Loading...',
+      innerHTML: '',
+    };
+    const fakePanel = {
+      tagName: 'INLINE-PREVIEW',
+      className: 'ng-star-inserted',
+      getBoundingClientRect: () => ({ width: 612, height: 808 }),
+      querySelector: (sel) => {
+        if (sel === '.title-container .title') return fakeTitleEl;
+        if (sel === 'xap-code-editor') return fakeHiddenEditor;
+        return null;
+      },
+    };
+    globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    globalThis.document = {
+      querySelectorAll: (sel) => (sel === 'inline-preview' ? [fakePanel] : []),
+      querySelector: () => null,
+    };
+    // Monaco starts undefined until Code tab is clicked
+    globalThis.window = {};
+
+    const makeTabBtn = (kind) => ({
+      async count() { return 1; },
+      first() { return this; },
+      async isVisible() { return true; },
+      async click() {
+        events.push(`click:${kind}`);
+        if (kind === 'code') {
+          globalThis.window = {
+            monaco: {
+              editor: {
+                getModels: () => [
+                  { getValue: () => htmlCode, getLanguageId: () => 'html' },
+                ],
+              },
+            },
+          };
+        }
+      },
+      async evaluate(fn) {
+        return fn({ click: () => {} });
+      },
+    });
+
+    const mockPage = {
+      evaluate: async (fn, arg) => fn(arg),
+      locator: (sel) => ({
+        last() { return this; },
+        first() { return this; },
+        locator(subSel) {
+          if (subSel.includes('Code') || subSel.includes('代码')) return makeTabBtn('code');
+          if (subSel.includes('Preview') || subSel.includes('预览')) return makeTabBtn('preview');
+          return {
+            async count() { return 0; },
+            first() { return this; },
+            async isVisible() { return false; },
+          };
+        },
+      }),
+    };
+
+    const extracted = await extractCanvasFromDom(mockPage, selectors);
+    assert.ok(extracted);
+    assert.equal(extracted.title, 'Hi Gemini Canvas Smoke Test');
+    assert.equal(extracted.ext, 'html');
+    assert.equal(extracted.isCode, true);
+    assert.equal(extracted.rawText, htmlCode);
+    assert.deepEqual(events, ['click:code', 'click:preview']);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
 });

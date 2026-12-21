@@ -449,13 +449,57 @@ async function extractLastResponseFromDom(page, selectors, minDim = 64, timestam
   );
 }
 
-async function extractCanvasFromDom(page, selectors) {
+const MONACO_LANG_TO_EXT = {
+  html: 'html',
+  typescriptreact: 'tsx',
+  tsx: 'tsx',
+  typescript: 'ts',
+  javascriptreact: 'jsx',
+  jsx: 'jsx',
+  javascript: 'js',
+  css: 'css',
+  scss: 'scss',
+  json: 'json',
+  python: 'py',
+  markdown: 'md',
+  sql: 'sql',
+  yaml: 'yml',
+  yml: 'yml',
+  xml: 'xml',
+  svg: 'svg',
+  shell: 'sh',
+  bash: 'sh',
+};
+
+export function inferCanvasExtension({ title = '', langId = '', isCode = false, rawText = '' } = {}) {
+  const extMatch = String(title || '').trim().match(/\.([a-zA-Z0-9]{1,8})$/);
+  if (extMatch) {
+    return extMatch[1].toLowerCase();
+  }
+  const normalizedLang = String(langId || '').trim().toLowerCase();
+  if (normalizedLang && MONACO_LANG_TO_EXT[normalizedLang]) {
+    return MONACO_LANG_TO_EXT[normalizedLang];
+  }
+  if (isCode) {
+    const text = String(rawText || '');
+    if (/<!DOCTYPE html|<html/i.test(text)) return 'html';
+    if (/^export\s+|import\s+.*from\s+['"]react/m.test(text)) return 'tsx';
+    if (/^const\s+|^function\s+|^import\s+/m.test(text)) return 'js';
+    if (/^\s*[.#a-zA-Z][^{]*\{[^}]*:/m.test(text)) return 'css';
+    return 'txt';
+  }
+  return 'md';
+}
+
+export async function extractCanvasFromDom(page, selectors) {
   const panelSels = selectors.gemini?.canvasPanel || [];
   const contentSels = selectors.gemini?.canvasContent || [];
   const titleSels = selectors.gemini?.canvasTitle || [];
+  const codeTabSels = selectors.gemini?.canvasCodeTabButton || [];
+  const previewTabSels = selectors.gemini?.canvasPreviewTabButton || [];
   if (panelSels.length === 0) return null;
 
-  return page.evaluate(
+  const readCanvasSnapshot = async () => page.evaluate(
     ({ pSels, cSels, tSels }) => {
       const isVisible = (el) => {
         if (!el) return false;
@@ -466,13 +510,18 @@ async function extractCanvasFromDom(page, selectors) {
       };
 
       let panel = null;
+      let panelSelector = '';
       for (const sel of pSels) {
         try {
-          const found = Array.from(document.querySelectorAll(sel)).find(isVisible);
-          if (found) { panel = found; break; }
+          const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+          if (matches.length > 0) {
+            panel = matches[matches.length - 1];
+            panelSelector = sel;
+            break;
+          }
         } catch {}
       }
-      if (!panel) return null;
+      if (!panel) return { panelFound: false, panelSelector: '', data: null };
 
       let title = '';
       for (const sel of tSels) {
@@ -485,39 +534,104 @@ async function extractCanvasFromDom(page, selectors) {
         } catch {}
       }
 
+      // Priority 1: Lossless Monaco editor model (works even in Preview mode when xap-code-editor is hidden)
+      try {
+        if (typeof window !== 'undefined' && typeof window.monaco !== 'undefined' && window.monaco?.editor?.getModels) {
+          const models = window.monaco.editor.getModels();
+          if (Array.isArray(models) && models.length > 0) {
+            for (let i = models.length - 1; i >= 0; i -= 1) {
+              const m = models[i];
+              const val = (typeof m?.getValue === 'function' ? m.getValue() : '').trim();
+              if (val.length > 0) {
+                const langId = typeof m?.getLanguageId === 'function' ? String(m.getLanguageId() || '') : '';
+                const isCode = !/^(markdown|plaintext)$/i.test(langId);
+                return { panelFound: true, panelSelector, data: { title, langId, isCode, rawText: val, rawHtml: '' } };
+              }
+            }
+          }
+        }
+      } catch {}
+
+      // Priority 2: Visible non-placeholder DOM content fallback
       let contentEl = null;
       for (const sel of cSels) {
         try {
           const el = panel.querySelector(sel);
-          if (el && (el.innerText || el.value || '').trim().length > 0) {
+          if (!el) continue;
+          const cls = String(el.className || '');
+          if (/\bhidden\b/i.test(cls)) continue;
+          const text = (el.value !== undefined ? el.value : el.innerText || '').trim();
+          if (text.length > 0 && !/^<?\s*Loading\.\.\.\s*$/i.test(text)) {
             contentEl = el;
             break;
           }
         } catch {}
       }
-      if (!contentEl) return null;
+      if (!contentEl) return { panelFound: true, panelSelector, data: null };
 
-      const isCode = /code-immersive|cm-content|pre/i.test(`${panel.tagName} ${contentEl.tagName} ${contentEl.className}`);
+      const isCode = /code-immersive|xap-code-editor|view-lines|cm-content|pre/i.test(`${panel.tagName} ${contentEl.tagName} ${contentEl.className}`);
       const rawText = (contentEl.value !== undefined ? contentEl.value : contentEl.innerText || '').trim();
       const rawHtml = contentEl.innerHTML || '';
-      if (!rawText) return null;
+      if (!rawText) return { panelFound: true, panelSelector, data: null };
 
-      // Infer extension from title or content
-      let ext = isCode ? 'txt' : 'md';
-      const extMatch = title.match(/\.([a-zA-Z0-9]{1,8})$/);
-      if (extMatch) {
-        ext = extMatch[1].toLowerCase();
-      } else if (isCode) {
-        if (/<!DOCTYPE html|<html/i.test(rawText)) ext = 'html';
-        else if (/^export\s+|import\s+.*from\s+['"]react/m.test(rawText)) ext = 'tsx';
-        else if (/^const\s+|^function\s+|^import\s+/m.test(rawText)) ext = 'js';
-        else if (/^\s*[.#a-zA-Z][^{]*\{[^}]*:/m.test(rawText)) ext = 'css';
-      }
-
-      return { title, isCode, ext, rawText, rawHtml };
+      return { panelFound: true, panelSelector, data: { title, langId: '', isCode, rawText, rawHtml } };
     },
     { pSels: panelSels, cSels: contentSels, tSels: titleSels }
-  ).catch(() => null);
+  ).catch(() => ({ panelFound: false, panelSelector: '', data: null }));
+
+  const firstVisibleTab = async (panelLoc, tabSels) => {
+    if (!panelLoc || tabSels.length === 0) return null;
+    for (const sel of tabSels) {
+      try {
+        const loc = panelLoc.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible().catch(() => false))) {
+          return loc;
+        }
+      } catch {}
+    }
+    return null;
+  };
+
+  // Step A: Direct read (zero overhead when Monaco is already loaded)
+  const initial = await readCanvasSnapshot();
+  if (initial.data) {
+    return {
+      ...initial.data,
+      ext: inferCanvasExtension(initial.data),
+    };
+  }
+
+  // Step B: If an inline Canvas panel is visible in Preview mode with lazy-loaded Monaco,
+  // temporarily click the Code tab to trigger Monaco load, poll up to 3s, then restore Preview.
+  if (initial.panelFound && initial.panelSelector && typeof page.locator === 'function' && codeTabSels.length > 0) {
+    const panelLoc = page.locator(initial.panelSelector).last();
+    const codeTab = await firstVisibleTab(panelLoc, codeTabSels);
+    if (codeTab) {
+      const previewTab = await firstVisibleTab(panelLoc, previewTabSels);
+      try {
+        await codeTab.click({ timeout: 2500 }).catch(() => codeTab.evaluate((el) => el.click()));
+        const deadline = Date.now() + 3000;
+        while (Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 150));
+          const snap = await readCanvasSnapshot();
+          if (snap.data) {
+            return {
+              ...snap.data,
+              ext: inferCanvasExtension(snap.data),
+            };
+          }
+        }
+      } catch {
+        // Ignore transient tab toggle errors
+      } finally {
+        if (previewTab) {
+          await previewTab.click({ timeout: 2000 }).catch(() => previewTab.evaluate((el) => el.click())).catch(() => {});
+        }
+      }
+    }
+  }
+
+  return null;
 }
 
 /**

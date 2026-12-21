@@ -437,7 +437,74 @@ async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachm
   return { count: expectedTotal, settled, channel: 'input_files' };
 }
 
-async function activateGeminiTool(page, toolName, selectors) {
+async function isToolControlActive(locator) {
+  return locator.evaluate((el) => (
+    el.getAttribute('aria-checked') === 'true'
+    || el.getAttribute('aria-pressed') === 'true'
+  )).catch(() => false);
+}
+
+async function dismissOpenMenus(page, times = 2) {
+  for (let i = 0; i < times; i += 1) {
+    await page.keyboard.press('Escape').catch(() => {});
+    if (i + 1 < times) await new Promise((r) => setTimeout(r, 80));
+  }
+}
+
+export async function deactivateActiveGeminiTools(page, selectors, options = {}) {
+  const closeSelectors = selectors.gemini?.activeToolCloseButton || [];
+  if (closeSelectors.length === 0) return 0;
+
+  const keepTool = String(options?.keepTool || '').trim().toLowerCase();
+  const keepPattern = keepTool === 'canvas'
+    ? /canvas|画布/i
+    : keepTool === 'deep_research'
+      ? /deep\s*research|深度研究/i
+      : null;
+
+  let cleared = 0;
+  for (let pass = 0; pass < 3; pass += 1) {
+    let clickedInPass = false;
+    for (const sel of closeSelectors) {
+      let locList;
+      let count = 0;
+      try {
+        locList = page.locator(sel);
+        count = await locList.count();
+      } catch {
+        continue;
+      }
+      if (count <= 0) continue;
+
+      for (let i = 0; i < count; i += 1) {
+        const item = locList.nth(i);
+        const visible = await item.isVisible().catch(() => false);
+        if (!visible) continue;
+
+        if (keepPattern) {
+          const label = await item.evaluate((el) => {
+            const aria = el.getAttribute('aria-label') || '';
+            const chip = el.closest?.('gem-attachment, mat-basic-chip, toolbox-drawer');
+            const chipText = chip?.textContent || '';
+            return `${aria} ${chipText}`.trim();
+          }).catch(() => '');
+          if (keepPattern.test(label)) continue;
+        }
+
+        await item.click({ timeout: 2000 }).catch(() => item.evaluate((el) => el.click()));
+        cleared += 1;
+        clickedInPass = true;
+        await new Promise((r) => setTimeout(r, 150));
+        break;
+      }
+      if (clickedInPass) break;
+    }
+    if (!clickedInPass) break;
+  }
+  return cleared;
+}
+
+export async function activateGeminiTool(page, toolName, selectors) {
   const toolSelectors = toolName === 'canvas'
     ? (selectors.gemini?.canvasToolButton || [])
     : toolName === 'deep_research'
@@ -446,25 +513,45 @@ async function activateGeminiTool(page, toolName, selectors) {
   if (toolSelectors.length === 0) return false;
 
   // 1. Direct visible button
-  const direct = await findFirstVisibleLocator(page, toolSelectors, 1200);
+  const direct = await findFirstVisibleLocator(page, toolSelectors, 600);
   if (direct) {
+    if (await isToolControlActive(direct.locator)) return true;
     await direct.locator.click({ timeout: 2500 }).catch(() => direct.locator.evaluate((el) => el.click()));
     await new Promise((r) => setTimeout(r, 250));
     return true;
   }
 
-  // 2. Open "Upload & tools" menu and click matching tool item
+  // 2. Open "Upload & tools" menu and locate matching tool item (supporting nested "More tools" submenu)
   const toolsBtn = await findFirstVisibleLocator(page, selectors.gemini?.uploadToolsButton || [], 1800);
-  if (toolsBtn) {
-    await toolsBtn.locator.click({ timeout: 2500 }).catch(() => toolsBtn.locator.evaluate((el) => el.click()));
-    const menuItem = await findFirstVisibleLocator(page, toolSelectors, 2500);
-    if (menuItem) {
-      await menuItem.locator.click({ timeout: 2500 }).catch(() => menuItem.locator.evaluate((el) => el.click()));
-      await new Promise((r) => setTimeout(r, 250));
+  if (!toolsBtn) return false;
+
+  await toolsBtn.locator.click({ timeout: 2500 }).catch(() => toolsBtn.locator.evaluate((el) => el.click()));
+  let menuItem = await findFirstVisibleLocator(page, toolSelectors, 500);
+
+  if (!menuItem) {
+    const moreItem = await findFirstVisibleLocator(page, selectors.gemini?.moreToolsMenuItem || [], 1500);
+    if (moreItem) {
+      await moreItem.locator.hover({ timeout: 2000 }).catch(() => {});
+      await new Promise((r) => setTimeout(r, 300));
+      menuItem = await findFirstVisibleLocator(page, toolSelectors, 1000);
+      if (!menuItem) {
+        await moreItem.locator.click({ timeout: 2000 }).catch(() => moreItem.locator.evaluate((el) => el.click()));
+        menuItem = await findFirstVisibleLocator(page, toolSelectors, 1500);
+      }
+    }
+  }
+
+  if (menuItem) {
+    if (await isToolControlActive(menuItem.locator)) {
+      await dismissOpenMenus(page, 2);
       return true;
     }
-    await page.keyboard.press('Escape').catch(() => {});
+    await menuItem.locator.click({ timeout: 2500 }).catch(() => menuItem.locator.evaluate((el) => el.click()));
+    await new Promise((r) => setTimeout(r, 250));
+    return true;
   }
+
+  await dismissOpenMenus(page, 2);
   return false;
 }
 
@@ -799,10 +886,13 @@ export async function sendToGemini(page, payload, deps) {
       throw new Error('未在 Gemini 页面找到输入框（请确认已登录并核对 config/selectors.json）');
     }
 
-    // 3. Optional Gemini tool activation (Canvas / Deep Research)
+    // 3. Optional Gemini tool activation (Canvas / Deep Research), clearing sticky chips first
     let toolActivated = false;
     if (geminiTool) {
+      await deactivateActiveGeminiTools(page, selectors, { keepTool: geminiTool }).catch(() => 0);
       toolActivated = await activateGeminiTool(page, geminiTool, selectors);
+    } else {
+      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
     }
 
     // 4. Dual-channel attachment upload (pure images -> paste; docs/videos/bundle/notes -> setInputFiles / filechooser)
@@ -821,6 +911,12 @@ export async function sendToGemini(page, payload, deps) {
       await insertTextIntoInput(page, inputFound.locator, promptText);
     }
     const sendInfo = await clickSendOrEnter(page, selectors, 6000);
+
+    // Clear sticky tool chip after sending a tool-enabled turn so it never pollutes the next question
+    if (toolActivated) {
+      await new Promise((r) => setTimeout(r, 450));
+      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
+    }
 
     // 6. Session binding & counter update
     if (conversationId) {

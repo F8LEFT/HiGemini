@@ -96,7 +96,9 @@
       ".code-block-decoration button",
       ".table-footer",
       "mat-icon",
-      "tts-control"
+      "tts-control",
+      "inline-preview",
+      "immersive-entry-chip"
     ],
     "topOffsetTargets": [
       "chat-app",
@@ -137,19 +139,45 @@
       "[role='menuitem']:has-text('Upload files')",
       "[role='menuitem']:has-text('上传文件')"
     ],
+    "moreToolsMenuItem": [
+      "gem-menu-item[role='menuitem']:has-text('More tools')",
+      "[role='menuitem']:has-text('More tools')",
+      "button:has-text('More tools')",
+      "gem-menu-item[role='menuitem']:has-text('更多工具')",
+      "[role='menuitem']:has-text('更多工具')",
+      "button:has-text('更多工具')"
+    ],
     "canvasToolButton": [
+      "gem-menu-item[role='menuitemcheckbox']:has-text('Canvas')",
+      "[role='menuitemcheckbox']:has-text('Canvas')",
       "button:has-text('Canvas')",
       "[role='menuitem']:has-text('Canvas')",
       "button[aria-label*='Canvas']",
-      "[data-test-id*='canvas']"
+      "[data-test-id*='canvas']",
+      "[role='menuitemcheckbox']:has-text('画布')"
     ],
     "deepResearchToolButton": [
+      "gem-menu-item[role='menuitemcheckbox']:has-text('Deep research')",
+      "[role='menuitemcheckbox']:has-text('Deep research')",
       "button:has-text('Deep Research')",
       "[role='menuitem']:has-text('Deep Research')",
       "button[aria-label*='Deep Research']",
+      "[role='menuitemcheckbox']:has-text('深度研究')",
       "button:has-text('深度研究')"
     ],
+    "activeToolCloseButton": [
+      "toolbox-drawer button[aria-label*='close' i]",
+      "toolbox-drawer button[aria-label*='Close']",
+      "toolbox-drawer button[aria-label*='关闭']",
+      "toolbox-drawer button[aria-label*='移除']",
+      "toolbox-drawer button[aria-label*='Remove']",
+      "toolbox-drawer button[aria-label*='Deselect']",
+      "toolbox-drawer gem-attachment button"
+    ],
     "canvasPanel": [
+      "inline-preview",
+      ".inline-preview-container",
+      "immersive-entry-chip",
       "immersive-panel",
       "code-immersive-panel",
       "document-immersive-panel",
@@ -158,6 +186,8 @@
       ".canvas-panel"
     ],
     "canvasContent": [
+      "xap-code-editor",
+      ".view-lines",
       ".ProseMirror",
       "[contenteditable='true'].document-editor",
       ".cm-content",
@@ -165,7 +195,21 @@
       ".markdown",
       "textarea"
     ],
+    "canvasCodeTabButton": [
+      "button[role='radio']:has-text('Code')",
+      "button:has-text('Code')",
+      "button[role='radio']:has-text('代码')",
+      "button:has-text('代码')"
+    ],
+    "canvasPreviewTabButton": [
+      "button[role='radio']:has-text('Preview')",
+      "button:has-text('Preview')",
+      "button[role='radio']:has-text('预览')",
+      "button:has-text('预览')"
+    ],
     "canvasTitle": [
+      ".title-container .title",
+      ".inline-preview-container .title",
       ".immersive-header h1",
       ".immersive-header h2",
       "[data-test-id*='immersive-title']",
