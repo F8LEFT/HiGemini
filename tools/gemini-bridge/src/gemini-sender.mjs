@@ -451,16 +451,72 @@ async function dismissOpenMenus(page, times = 2) {
   }
 }
 
+function getToolMatchPattern(toolName) {
+  const normalized = String(toolName || '').trim().toLowerCase();
+  if (normalized === 'canvas') return /canvas|画布/i;
+  if (normalized === 'deep_research') return /deep\s*research|深度研究/i;
+  return null;
+}
+
+async function hasActiveToolChip(page, toolName, selectors) {
+  const pattern = getToolMatchPattern(toolName);
+  const closeSelectors = selectors.gemini?.activeToolCloseButton || [];
+  if (!pattern || closeSelectors.length === 0) return false;
+
+  for (const sel of closeSelectors) {
+    let locList;
+    let count = 0;
+    try {
+      locList = page.locator(sel);
+      count = await locList.count();
+    } catch {
+      continue;
+    }
+    if (count <= 0) continue;
+
+    for (let i = 0; i < count; i += 1) {
+      const item = locList.nth(i);
+      const visible = await item.isVisible().catch(() => false);
+      if (!visible) continue;
+      const label = await item.evaluate((el) => {
+        const aria = el.getAttribute('aria-label') || '';
+        const chip = el.closest?.('gem-attachment, mat-basic-chip, toolbox-drawer');
+        const chipText = chip?.textContent || '';
+        return `${aria} ${chipText}`.trim();
+      }).catch(() => '');
+      if (pattern.test(label)) return true;
+    }
+  }
+  return false;
+}
+
+export async function reconcileGeminiToolState(page, inputLocator, geminiTool, selectors, options = {}) {
+  const focusSettleMs = Number.isFinite(options.focusSettleMs) ? Math.max(0, options.focusSettleMs) : 120;
+  if (inputLocator) {
+    await focusInputSafely(inputLocator);
+    if (focusSettleMs > 0) {
+      await new Promise((r) => setTimeout(r, focusSettleMs));
+    }
+  }
+
+  if (!geminiTool) {
+    const cleared = await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
+    return { toolActivated: false, reused: false, cleared };
+  }
+
+  const cleared = await deactivateActiveGeminiTools(page, selectors, { keepTool: geminiTool }).catch(() => 0);
+  if (await hasActiveToolChip(page, geminiTool, selectors).catch(() => false)) {
+    return { toolActivated: true, reused: true, cleared };
+  }
+  const toolActivated = await activateGeminiTool(page, geminiTool, selectors);
+  return { toolActivated, reused: false, cleared };
+}
+
 export async function deactivateActiveGeminiTools(page, selectors, options = {}) {
   const closeSelectors = selectors.gemini?.activeToolCloseButton || [];
   if (closeSelectors.length === 0) return 0;
 
-  const keepTool = String(options?.keepTool || '').trim().toLowerCase();
-  const keepPattern = keepTool === 'canvas'
-    ? /canvas|画布/i
-    : keepTool === 'deep_research'
-      ? /deep\s*research|深度研究/i
-      : null;
+  const keepPattern = getToolMatchPattern(options?.keepTool);
 
   let cleared = 0;
   for (let pass = 0; pass < 3; pass += 1) {
@@ -480,6 +536,11 @@ export async function deactivateActiveGeminiTools(page, selectors, options = {})
         const item = locList.nth(i);
         const visible = await item.isVisible().catch(() => false);
         if (!visible) continue;
+
+        const isDisabled = await item.evaluate((el) => (
+          Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
+        )).catch(() => false);
+        if (isDisabled) continue;
 
         if (keepPattern) {
           const label = await item.evaluate((el) => {
@@ -886,14 +947,9 @@ export async function sendToGemini(page, payload, deps) {
       throw new Error('未在 Gemini 页面找到输入框（请确认已登录并核对 config/selectors.json）');
     }
 
-    // 3. Optional Gemini tool activation (Canvas / Deep Research), clearing sticky chips first
-    let toolActivated = false;
-    if (geminiTool) {
-      await deactivateActiveGeminiTools(page, selectors, { keepTool: geminiTool }).catch(() => 0);
-      toolActivated = await activateGeminiTool(page, geminiTool, selectors);
-    } else {
-      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
-    }
+    // 3. Focus input (to expand collapsed bar) and reconcile sticky Gemini tool chips before sending
+    const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
+    const toolActivated = Boolean(toolState.toolActivated);
 
     // 4. Dual-channel attachment upload (pure images -> paste; docs/videos/bundle/notes -> setInputFiles / filechooser)
     const uploadResult = await uploadFilesDualChannel(
@@ -911,12 +967,6 @@ export async function sendToGemini(page, payload, deps) {
       await insertTextIntoInput(page, inputFound.locator, promptText);
     }
     const sendInfo = await clickSendOrEnter(page, selectors, 6000);
-
-    // Clear sticky tool chip after sending a tool-enabled turn so it never pollutes the next question
-    if (toolActivated) {
-      await new Promise((r) => setTimeout(r, 450));
-      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
-    }
 
     // 6. Session binding & counter update
     if (conversationId) {

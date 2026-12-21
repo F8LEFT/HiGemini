@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { extractCanvasFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -835,4 +835,131 @@ test('extractCanvasFromDom scopes Canvas detection strictly to the latest model-
     globalThis.window = prevWin;
     globalThis.getComputedStyle = prevGetComputedStyle;
   }
+});
+
+test('reconcileGeminiToolState focuses collapsed input first, clears stale chips, reuses matching chip, and switches tools cleanly', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+
+  const createCollapsiblePage = (initialChips = []) => {
+    let chips = [...initialChips];
+    let focused = false;
+    let menuOpen = false;
+    let submenuOpen = false;
+    const events = [];
+
+    const inputLocator = {
+      async click() {
+        events.push('focus:input');
+        focused = true;
+      },
+      async evaluate(fn) {
+        return fn({ focus: () => { focused = true; } });
+      },
+    };
+
+    const page = {
+      locator: (sel) => {
+        if (/toolbox-drawer/.test(sel)) {
+          const visibleChips = () => (focused ? chips : []);
+          return {
+            async count() { return visibleChips().length; },
+            nth(i) {
+              return {
+                async isVisible() { return focused && Boolean(chips[i]); },
+                async evaluate(fn) {
+                  const chip = chips[i];
+                  if (!chip) return null;
+                  const fakeEl = {
+                    disabled: false,
+                    getAttribute: (name) => {
+                      if (name === 'aria-label') return chip.ariaLabel;
+                      if (name === 'aria-disabled') return 'false';
+                      return null;
+                    },
+                    closest: () => ({ textContent: chip.label }),
+                    click: () => {
+                      events.push(`close:${chip.ariaLabel}`);
+                      chips = chips.filter((c) => c !== chip);
+                    },
+                  };
+                  return fn(fakeEl);
+                },
+                async click() {
+                  const chip = chips[i];
+                  if (!chip) return;
+                  events.push(`close:${chip.ariaLabel}`);
+                  chips = chips.filter((c) => c !== chip);
+                },
+              };
+            },
+            first() { return this.nth(0); },
+          };
+        }
+
+        const isVisible = () => {
+          if (sel === "button[aria-label*='Upload & tools']") return true;
+          if (menuOpen && /More tools/.test(sel) && /menuitem|button/.test(sel)) return true;
+          if (submenuOpen && /Canvas/.test(sel) && sel.includes('menuitemcheckbox')) return true;
+          return false;
+        };
+        return {
+          first() { return this; },
+          async count() { return isVisible() ? 1 : 0; },
+          async isVisible() { return isVisible(); },
+          async hover() {
+            events.push(`hover:${sel}`);
+            if (menuOpen && /More tools/.test(sel)) submenuOpen = true;
+          },
+          async click() {
+            events.push(`click:${sel}`);
+            if (sel === "button[aria-label*='Upload & tools']") {
+              menuOpen = true;
+            } else if (/Canvas/.test(sel) && submenuOpen) {
+              chips.push({ label: 'Canvas', ariaLabel: 'close Canvas' });
+              menuOpen = false;
+              submenuOpen = false;
+            }
+          },
+          async evaluate(fn) {
+            return fn({
+              getAttribute: () => 'false',
+              click: () => {},
+            });
+          },
+        };
+      },
+      keyboard: {
+        async press(key) {
+          events.push(`press:${key}`);
+          menuOpen = false;
+          submenuOpen = false;
+        },
+      },
+    };
+    return { page, inputLocator, events, remaining: () => chips };
+  };
+
+  // Case A: Normal send after sticky Canvas on collapsed/unfocused input -> focuses first, then clears Canvas
+  const caseA = createCollapsiblePage([{ label: 'Canvas', ariaLabel: 'close Canvas' }]);
+  const resA = await reconcileGeminiToolState(caseA.page, caseA.inputLocator, '', selectors, { focusSettleMs: 0 });
+  assert.deepEqual(resA, { toolActivated: false, reused: false, cleared: 1 });
+  assert.equal(caseA.events[0], 'focus:input');
+  assert.ok(caseA.events.includes('close:close Canvas'));
+  assert.equal(caseA.remaining().length, 0);
+
+  // Case B: Same tool already active -> reuses chip without opening Upload & tools menu
+  const caseB = createCollapsiblePage([{ label: 'Canvas', ariaLabel: 'close Canvas' }]);
+  const resB = await reconcileGeminiToolState(caseB.page, caseB.inputLocator, 'canvas', selectors, { focusSettleMs: 0 });
+  assert.deepEqual(resB, { toolActivated: true, reused: true, cleared: 0 });
+  assert.equal(caseB.events.some((e) => e.includes('Upload & tools')), false);
+  assert.deepEqual(caseB.remaining().map((c) => c.label), ['Canvas']);
+
+  // Case C: Switching tool (Deep research active -> requesting canvas) -> clears Deep research, then activates Canvas
+  const caseC = createCollapsiblePage([{ label: 'Deep research', ariaLabel: 'close Deep research' }]);
+  const resC = await reconcileGeminiToolState(caseC.page, caseC.inputLocator, 'canvas', selectors, { focusSettleMs: 0 });
+  assert.deepEqual(resC, { toolActivated: true, reused: false, cleared: 1 });
+  assert.equal(caseC.events[0], 'focus:input');
+  assert.ok(caseC.events.includes('close:close Deep research'));
+  assert.ok(caseC.events.some((e) => e.startsWith('hover:') && e.includes('More tools')));
+  assert.deepEqual(caseC.remaining().map((c) => c.label), ['Canvas']);
 });
