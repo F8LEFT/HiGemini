@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
-import { extractCanvasFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
+import { extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
   appendBridgeLog,
@@ -565,6 +565,7 @@ test('extractCanvasFromDom harvests inline-preview via Monaco models and selecto
       },
     };
     globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    globalThis.window = { getComputedStyle: globalThis.getComputedStyle };
     globalThis.document = {
       querySelectorAll: (sel) => (sel === 'inline-preview' ? [fakePanel] : []),
       querySelector: () => null,
@@ -693,6 +694,7 @@ test('extractCanvasFromDom clicks Code tab to lazy-load Monaco when Preview mode
       },
     };
     globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    globalThis.window = { getComputedStyle: globalThis.getComputedStyle };
     globalThis.document = {
       querySelectorAll: (sel) => (sel === 'inline-preview' ? [fakePanel] : []),
       querySelector: () => null,
@@ -962,4 +964,100 @@ test('reconcileGeminiToolState focuses collapsed input first, clears stale chips
   assert.ok(caseC.events.includes('close:close Deep research'));
   assert.ok(caseC.events.some((e) => e.startsWith('hover:') && e.includes('More tools')));
   assert.deepEqual(caseC.remaining().map((c) => c.label), ['Canvas']);
+});
+
+test('htmlToGfmMarkdown collapses multi-paragraph table cells into valid single-line GFM rows', () => {
+  const html = [
+    '<table>',
+    '<thead><tr><th><p>维度</p></th><th><p>node:test</p></th><th><p>Vitest</p></th></tr></thead>',
+    '<tbody>',
+    '<tr><td><p>启动速度</p></td><td><p>约 1.2 s</p><p>零依赖</p></td><td><p>约 1.5 s | 含 worker</p></td></tr>',
+    '</tbody>',
+    '</table>',
+  ].join('');
+
+  const md = htmlToGfmMarkdown(html).trim();
+  const lines = md.split('\n');
+  assert.equal(lines.length, 3, `Expected 3 single-line GFM table rows, got:\n${md}`);
+  for (const line of lines) {
+    assert.ok(line.startsWith('| ') && line.endsWith(' |'), `Broken GFM table row: ${line}`);
+  }
+  assert.ok(lines[2].includes('约 1.2 s 零依赖'));
+  assert.ok(lines[2].includes('约 1.5 s \\| 含 worker'));
+});
+
+test('extractLastResponseFromDom harvests visible deep-research-immersive-panel as primary spec and extractCanvasFromDom ignores it', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(Array.isArray(selectors.gemini.deepResearchPanel));
+  assert.ok(selectors.gemini.deepResearchPanel.includes('deep-research-immersive-panel'));
+  assert.ok(selectors.gemini.responseNoise.includes('deep-research-source-lists'));
+  assert.ok(selectors.gemini.responseNoise.includes('sources-carousel-inline'));
+  assert.ok(selectors.gemini.responseNoise.includes('thinking-panel'));
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    const reportHtml = '<h1>调研报告</h1><p>核心结论</p>';
+    const chatHtml = "<p>I've completed your research.</p>";
+    const makeClone = (html) => ({
+      innerHTML: html,
+      querySelectorAll: () => [],
+    });
+    const drMarkdownEl = {
+      cloneNode: () => makeClone(reportHtml),
+      querySelectorAll: () => [],
+      innerText: '调研报告\n核心结论',
+    };
+    const drPanelEl = {
+      tagName: 'DEEP-RESEARCH-IMMERSIVE-PANEL',
+      className: 'ng-star-inserted',
+      getBoundingClientRect: () => ({ width: 672, height: 782 }),
+      matches: (sel) => sel === 'deep-research-immersive-panel',
+      querySelector: (sel) => (sel === '.markdown' || sel === 'message-content .markdown' ? drMarkdownEl : null),
+      querySelectorAll: () => [],
+    };
+    const outerImmersiveEl = {
+      tagName: 'IMMERSIVE-PANEL',
+      className: 'ng-trigger',
+      getBoundingClientRect: () => ({ width: 672, height: 782 }),
+      matches: (sel) => sel === 'immersive-panel',
+      querySelector: (sel) => (sel === 'deep-research-immersive-panel' ? drPanelEl : null),
+      querySelectorAll: (sel) => (sel === 'deep-research-immersive-panel' ? [drPanelEl] : []),
+    };
+    const chatMarkdownEl = {
+      cloneNode: () => makeClone(chatHtml),
+      querySelectorAll: () => [],
+      innerText: "I've completed your research.",
+    };
+    const modelRespEl = {
+      querySelector: (sel) => (sel === '.markdown' || sel === 'message-content .markdown' ? chatMarkdownEl : null),
+      querySelectorAll: (sel) => (sel === 'immersive-panel' ? [outerImmersiveEl] : []),
+    };
+
+    globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    globalThis.window = { getComputedStyle: globalThis.getComputedStyle };
+    globalThis.document = {
+      querySelectorAll: (sel) => {
+        if (sel === 'deep-research-immersive-panel') return [drPanelEl];
+        if (sel === 'immersive-panel') return [outerImmersiveEl];
+        if (sel === 'model-response') return [modelRespEl];
+        return [];
+      },
+      querySelector: () => null,
+    };
+
+    const mockPage = { evaluate: async (fn, arg) => fn(arg) };
+    const harvested = await extractLastResponseFromDom(mockPage, selectors);
+    assert.equal(harvested.source, 'deep_research_panel');
+    assert.ok(harvested.html.includes('调研报告'));
+    assert.equal(harvested.html.includes("I've completed your research."), false);
+
+    const canvas = await extractCanvasFromDom(mockPage, selectors);
+    assert.equal(canvas, null, 'Deep Research panel must NOT be misclassified as a Canvas artifact');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
 });

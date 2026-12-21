@@ -98,7 +98,10 @@
       "mat-icon",
       "tts-control",
       "inline-preview",
-      "immersive-entry-chip"
+      "immersive-entry-chip",
+      "deep-research-source-lists",
+      "sources-carousel-inline",
+      "thinking-panel"
     ],
     "topOffsetTargets": [
       "chat-app",
@@ -173,6 +176,9 @@
       "toolbox-drawer button[aria-label*='Remove']",
       "toolbox-drawer button[aria-label*='Deselect']",
       "toolbox-drawer gem-attachment button"
+    ],
+    "deepResearchPanel": [
+      "deep-research-immersive-panel"
     ],
     "canvasPanel": [
       "inline-preview",

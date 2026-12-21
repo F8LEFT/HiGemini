@@ -21,6 +21,24 @@ function createTurndownService() {
     td.use(turndownPluginGfm.gfm);
   }
 
+  // Collapse multi-paragraph / multiline content inside table cells into valid single-line GFM rows
+  td.addRule('cleanTableCell', {
+    filter: ['th', 'td'],
+    replacement: (content, node) => {
+      const parent = node.parentNode;
+      const cells = parent && parent.childNodes
+        ? Array.from(parent.childNodes).filter((n) => n.nodeName === 'TH' || n.nodeName === 'TD')
+        : [];
+      const index = cells.indexOf(node);
+      const cleaned = String(content || '')
+        .replace(/\r?\n+/g, ' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+        .replace(/\|/g, '\\|');
+      return `${index === 0 ? '| ' : ' '}${cleaned} |`;
+    },
+  });
+
   // Preserve Gemini fenced code blocks with language identifiers
   td.addRule('geminiCodeBlock', {
     filter: (node) => {
@@ -87,11 +105,12 @@ export function formatSpecTimestamp(date = new Date()) {
 async function getResponseSnapshot(page, selectors) {
   const modelSelectors = selectors.gemini?.modelResponse || ['model-response'];
   const contentSelectors = selectors.gemini?.responseContent || ['.markdown'];
+  const drSelectors = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
   const stopSelectors = selectors.gemini?.stopButton || [];
   const sendSelectors = selectors.gemini?.sendButton || [];
 
   return page.evaluate(
-    ({ mSels, cSels, stopSels, sendSels }) => {
+    ({ mSels, cSels, drSels, stopSels, sendSels }) => {
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
@@ -132,6 +151,22 @@ async function getResponseSnapshot(page, selectors) {
       }
 
       if (responses.length === 0) {
+        for (const sel of drSels) {
+          try {
+            const visibleDr = Array.from(document.querySelectorAll(sel)).filter((el) => {
+              if (!isVisible(el)) return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 120 && r.height > 120;
+            });
+            if (visibleDr.length > 0) {
+              responses = [visibleDr[visibleDr.length - 1]];
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      if (responses.length === 0) {
         return { count: 0, textLen: 0, imgCount: 0, imagesReady: true, isGenerating, sendReady };
       }
 
@@ -158,7 +193,7 @@ async function getResponseSnapshot(page, selectors) {
         sendReady,
       };
     },
-    { mSels: modelSelectors, cSels: contentSelectors, stopSels: stopSelectors, sendSels: sendSelectors }
+    { mSels: modelSelectors, cSels: contentSelectors, drSels: drSelectors, stopSels: stopSelectors, sendSels: sendSelectors }
   );
 }
 
@@ -203,37 +238,80 @@ export async function waitForStreamSettled(page, selectors, harvesterConfig = {}
 /**
  * Extracts the latest model response: lossless full-res PNGs, SVGs (+ PNG copies), and cleaned HTML.
  */
-async function extractLastResponseFromDom(page, selectors, minDim = 64, timestamp = Date.now()) {
+export async function extractLastResponseFromDom(page, selectors, minDim = 64, timestamp = Date.now()) {
   const modelSelectors = selectors.gemini?.modelResponse || ['model-response'];
   const contentSelectors = selectors.gemini?.responseContent || ['.markdown'];
+  const drSelectors = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
   const noiseSelectors = selectors.gemini?.responseNoise || [];
 
   return page.evaluate(
-    async ({ mSels, cSels, nSels, minDimension, ts }) => {
-      let responses = [];
-      for (const sel of mSels) {
+    async ({ mSels, cSels, drSels, nSels, minDimension, ts }) => {
+      const isPanelVisible = (el) => {
+        if (!el) return false;
+        const style = window.getComputedStyle(el);
+        if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+          return false;
+        }
+        const rect = el.getBoundingClientRect();
+        return rect.width > 120 && rect.height > 120;
+      };
+
+      // Priority 1: If a visible Deep Research report panel is open, harvest it directly as the primary spec
+      let source = 'model_response';
+      let contentEl = null;
+      for (const sel of drSels) {
         try {
-          const found = document.querySelectorAll(sel);
-          if (found.length > 0) {
-            responses = Array.from(found);
+          const panels = Array.from(document.querySelectorAll(sel)).filter(isPanelVisible);
+          if (panels.length === 0) continue;
+          const panel = panels[panels.length - 1];
+          let foundContent = null;
+          for (const cSel of cSels) {
+            try {
+              const candidate = panel.querySelector(cSel);
+              if (candidate && (candidate.innerText || '').trim().length > 0) {
+                foundContent = candidate;
+                break;
+              }
+            } catch {}
+          }
+          if (!foundContent && (panel.innerText || '').trim().length > 0) {
+            foundContent = panel;
+          }
+          if (foundContent) {
+            contentEl = foundContent;
+            source = 'deep_research_panel';
             break;
           }
         } catch {}
-      }
-      if (responses.length === 0) {
-        return { error: '未找到任何 Gemini 模型回复节点，请先在网页端产生至少一条回复' };
       }
 
-      const last = responses[responses.length - 1];
-      let contentEl = last;
-      for (const sel of cSels) {
-        try {
-          const found = last.querySelector(sel);
-          if (found) {
-            contentEl = found;
-            break;
-          }
-        } catch {}
+      // Priority 2: Standard latest <model-response>
+      if (!contentEl) {
+        let responses = [];
+        for (const sel of mSels) {
+          try {
+            const found = document.querySelectorAll(sel);
+            if (found.length > 0) {
+              responses = Array.from(found);
+              break;
+            }
+          } catch {}
+        }
+        if (responses.length === 0) {
+          return { error: '未找到任何 Gemini 模型回复节点，请先在网页端产生至少一条回复' };
+        }
+
+        const last = responses[responses.length - 1];
+        contentEl = last;
+        for (const sel of cSels) {
+          try {
+            const found = last.querySelector(sel);
+            if (found) {
+              contentEl = found;
+              break;
+            }
+          } catch {}
+        }
       }
 
       function arrayBufferToBase64(buffer) {
@@ -443,9 +521,10 @@ async function extractLastResponseFromDom(page, selectors, minDim = 64, timestam
       return {
         html: clone.innerHTML,
         assets,
+        source,
       };
     },
-    { mSels: modelSelectors, cSels: contentSelectors, nSels: noiseSelectors, minDimension: minDim, ts: timestamp }
+    { mSels: modelSelectors, cSels: contentSelectors, drSels: drSelectors, nSels: noiseSelectors, minDimension: minDim, ts: timestamp }
   );
 }
 
@@ -494,6 +573,7 @@ export function inferCanvasExtension({ title = '', langId = '', isCode = false, 
 export async function extractCanvasFromDom(page, selectors) {
   const modelSels = selectors.gemini?.modelResponse || ['model-response'];
   const panelSels = selectors.gemini?.canvasPanel || [];
+  const drSels = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
   const contentSels = selectors.gemini?.canvasContent || [];
   const titleSels = selectors.gemini?.canvasTitle || [];
   const codeTabSels = selectors.gemini?.canvasCodeTabButton || [];
@@ -501,7 +581,7 @@ export async function extractCanvasFromDom(page, selectors) {
   if (panelSels.length === 0) return null;
 
   const readCanvasSnapshot = async () => page.evaluate(
-    ({ mSels, pSels, cSels, tSels }) => {
+    ({ mSels, pSels, drSels: deepResearchSels, cSels, tSels }) => {
       const isVisible = (el) => {
         if (!el) return false;
         const st = getComputedStyle(el);
@@ -510,6 +590,21 @@ export async function extractCanvasFromDom(page, selectors) {
         return r.width > 120 && r.height > 120;
       };
       const isInlineSelector = (sel) => /inline-preview|immersive-entry-chip/i.test(sel);
+      const isDeepResearchContainer = (el) => {
+        if (!el) return false;
+        if (/^deep-research/i.test(el.tagName || '')) return true;
+        return deepResearchSels.some((drSel) => {
+          try {
+            if (typeof el.matches === 'function' && el.matches(drSel)) return true;
+            if (typeof el.querySelectorAll === 'function' && Array.from(el.querySelectorAll(drSel)).some(isVisible)) {
+              return true;
+            }
+            return false;
+          } catch {
+            return false;
+          }
+        });
+      };
 
       // Lock onto the latest <model-response> when present so stale Canvas cards
       // from earlier turns never leak into non-Canvas follow-up replies.
@@ -553,7 +648,7 @@ export async function extractCanvasFromDom(page, selectors) {
         for (const sel of pSels) {
           try {
             const list = typeof lastResponse.querySelectorAll === 'function'
-              ? Array.from(lastResponse.querySelectorAll(sel)).filter(isVisible)
+              ? Array.from(lastResponse.querySelectorAll(sel)).filter((el) => isVisible(el) && !isDeepResearchContainer(el))
               : [];
             if (list.length > 0) {
               panel = list[list.length - 1];
@@ -570,7 +665,7 @@ export async function extractCanvasFromDom(page, selectors) {
           for (const sel of pSels) {
             if (isInlineSelector(sel)) continue;
             try {
-              const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+              const matches = Array.from(document.querySelectorAll(sel)).filter((el) => isVisible(el) && !isDeepResearchContainer(el));
               if (matches.length > 0) {
                 panel = matches[matches.length - 1];
                 panelSelector = sel;
@@ -584,7 +679,7 @@ export async function extractCanvasFromDom(page, selectors) {
         // Standalone fallback when no model-response wrapper exists
         for (const sel of pSels) {
           try {
-            const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+            const matches = Array.from(document.querySelectorAll(sel)).filter((el) => isVisible(el) && !isDeepResearchContainer(el));
             if (matches.length > 0) {
               panel = matches[matches.length - 1];
               panelSelector = sel;
@@ -667,7 +762,7 @@ export async function extractCanvasFromDom(page, selectors) {
         data: { title, langId: '', isCode, rawText, rawHtml },
       };
     },
-    { mSels: modelSels, pSels: panelSels, cSels: contentSels, tSels: titleSels }
+    { mSels: modelSels, pSels: panelSels, drSels: drSels, cSels: contentSels, tSels: titleSels }
   ).catch(() => ({ panelFound: false, panelSelector: '', modelSelector: '', panelInLastResponse: false, data: null }));
 
   const firstVisibleTab = async (panelLoc, tabSels) => {
@@ -843,7 +938,9 @@ export async function harvestLatestResponse(page, options, deps) {
     throw new Error(extracted.error);
   }
 
-  const rawCanvas = await extractCanvasFromDom(page, selectors);
+  const rawCanvas = extracted.source === 'deep_research_panel'
+    ? null
+    : await extractCanvasFromDom(page, selectors);
   const canvasArtifact = rawCanvas
     ? {
         title: rawCanvas.title,
