@@ -180,6 +180,16 @@
     "deepResearchPanel": [
       "deep-research-immersive-panel"
     ],
+    "deepResearchCard": [
+      "gem-processing-card"
+    ],
+    "deepResearchOpenButton": [
+      "gem-button.open-button button",
+      "gem-processing-card .actions button:has-text('Open')",
+      "gem-processing-card .actions button:has-text('打开')",
+      "gem-processing-card button[aria-label^='Open ']",
+      "gem-processing-card button[aria-label*='打开']"
+    ],
     "canvasPanel": [
       "inline-preview",
       ".inline-preview-container",

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
-import { extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
+import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
   appendBridgeLog,
@@ -1055,6 +1055,106 @@ test('extractLastResponseFromDom harvests visible deep-research-immersive-panel 
 
     const canvas = await extractCanvasFromDom(mockPage, selectors);
     assert.equal(canvas, null, 'Deep Research panel must NOT be misclassified as a Canvas artifact');
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});
+
+test('ensureDeepResearchPanelReady handles already_open, auto-opens completed card, blocks in_progress, and skips plain follow-ups', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(Array.isArray(selectors.gemini.deepResearchCard));
+  assert.ok(selectors.gemini.deepResearchCard.includes('gem-processing-card'));
+  assert.ok(Array.isArray(selectors.gemini.deepResearchOpenButton));
+  assert.ok(selectors.gemini.deepResearchOpenButton.includes('gem-button.open-button button'));
+
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    const createScenarioPage = ({ panelOpen = false, lastCard = null, olderCard = null, openLoadsPanel = true } = {}) => {
+      let isOpen = panelOpen;
+      const clicked = [];
+      const drMarkdownEl = { innerText: '完整调研报告内容' };
+      const drPanelEl = {
+        tagName: 'DEEP-RESEARCH-IMMERSIVE-PANEL',
+        getBoundingClientRect: () => ({ width: 672, height: 782 }),
+        querySelector: (sel) => (sel === '.markdown' || sel === 'message-content .markdown' ? drMarkdownEl : null),
+      };
+      const makeCardEl = (card) => (card ? {
+        className: card.completed ? 'ng-star-inserted completed' : 'ng-star-inserted',
+        querySelector: (sel) => (card.completed && /open-button/.test(sel) ? { tagName: 'BUTTON' } : null),
+      } : null);
+      const turn1El = {
+        querySelectorAll: (sel) => (sel === 'gem-processing-card' && olderCard ? [makeCardEl(olderCard)] : []),
+      };
+      const turn2El = {
+        querySelectorAll: (sel) => (sel === 'gem-processing-card' && lastCard ? [makeCardEl(lastCard)] : []),
+      };
+
+      globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+      globalThis.window = { getComputedStyle: globalThis.getComputedStyle };
+      globalThis.document = {
+        querySelectorAll: (sel) => {
+          if (sel === 'deep-research-immersive-panel') return isOpen ? [drPanelEl] : [];
+          if (sel === 'model-response') return olderCard ? [turn1El, turn2El] : [turn2El];
+          return [];
+        },
+        querySelector: () => null,
+      };
+
+      const makeOpenBtn = (hasBtn) => ({
+        first() { return this; },
+        async count() { return hasBtn ? 1 : 0; },
+        async isVisible() { return hasBtn; },
+        async click() {
+          clicked.push('open');
+          if (openLoadsPanel) isOpen = true;
+        },
+        async evaluate(fn) {
+          return fn({
+            click() {
+              clicked.push('open');
+              if (openLoadsPanel) isOpen = true;
+            },
+          });
+        },
+      });
+
+      const page = {
+        evaluate: async (fn, arg) => fn(arg),
+        locator: (sel) => ({
+          last() { return this; },
+          first() { return this; },
+          locator: (subSel) => makeOpenBtn(Boolean(lastCard?.completed) && /open/i.test(subSel)),
+        }),
+      };
+      return { page, clicked };
+    };
+
+    // State 1: Panel already open -> returns already_open without clicking
+    const s1 = createScenarioPage({ panelOpen: true, lastCard: { completed: true } });
+    assert.deepEqual(await ensureDeepResearchPanelReady(s1.page, selectors, { timeoutMs: 200, pollMs: 10 }), { status: 'already_open' });
+    assert.deepEqual(s1.clicked, []);
+
+    // State 2: Completed card outside -> clicks Open and waits for panel markdown
+    const s2 = createScenarioPage({ panelOpen: false, lastCard: { completed: true }, openLoadsPanel: true });
+    assert.deepEqual(await ensureDeepResearchPanelReady(s2.page, selectors, { timeoutMs: 500, pollMs: 10 }), { status: 'opened' });
+    assert.deepEqual(s2.clicked, ['open']);
+
+    // State 3: In-progress card -> rejects with clear message
+    const s3 = createScenarioPage({ panelOpen: false, lastCard: { completed: false } });
+    await assert.rejects(
+      () => ensureDeepResearchPanelReady(s3.page, selectors, { timeoutMs: 200, pollMs: 10 }),
+      /Deep Research 仍在研究中/
+    );
+    assert.deepEqual(s3.clicked, []);
+
+    // State 4: Plain follow-up after an older completed card -> returns none without opening older card
+    const s4 = createScenarioPage({ panelOpen: false, lastCard: null, olderCard: { completed: true } });
+    assert.deepEqual(await ensureDeepResearchPanelReady(s4.page, selectors, { timeoutMs: 200, pollMs: 10 }), { status: 'none' });
+    assert.deepEqual(s4.clicked, []);
   } finally {
     globalThis.document = prevDoc;
     globalThis.window = prevWin;

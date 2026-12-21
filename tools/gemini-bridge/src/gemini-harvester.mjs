@@ -894,6 +894,126 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
   };
 }
 
+export async function ensureDeepResearchPanelReady(page, selectors, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(200, options.timeoutMs) : 5000;
+  const pollMs = Number.isFinite(options.pollMs) ? Math.max(20, options.pollMs) : 150;
+  const modelSels = selectors.gemini?.modelResponse || ['model-response'];
+  const contentSels = selectors.gemini?.responseContent || ['.markdown'];
+  const drSels = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
+  const cardSels = selectors.gemini?.deepResearchCard || ['gem-processing-card'];
+  const openBtnSels = selectors.gemini?.deepResearchOpenButton || ['gem-button.open-button button'];
+
+  const inspectState = async () => page.evaluate(
+    ({ mSels, drSels: deepResearchSels, cSels, cardSels: processingCardSels }) => {
+      const isVisible = (el) => {
+        if (!el) return false;
+        const st = window.getComputedStyle(el);
+        if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        const r = el.getBoundingClientRect();
+        return r.width > 120 && r.height > 120;
+      };
+
+      // 1. Check if a Deep Research report panel is already open
+      for (const sel of deepResearchSels) {
+        try {
+          const panels = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+          if (panels.length > 0) {
+            const panel = panels[panels.length - 1];
+            const hasContent = cSels.some((cSel) => {
+              try {
+                const candidate = panel.querySelector(cSel);
+                return Boolean(candidate && (candidate.innerText || '').trim().length > 0);
+              } catch {
+                return false;
+              }
+            }) || (panel.innerText || '').trim().length > 0;
+            return { state: 'panel_open', hasContent, modelSelector: '' };
+          }
+        } catch {}
+      }
+
+      // 2. Inspect strictly the latest <model-response> for a processing card
+      let responses = [];
+      let modelSelector = '';
+      for (const sel of mSels) {
+        try {
+          const found = document.querySelectorAll(sel);
+          if (found.length > 0) {
+            responses = Array.from(found);
+            modelSelector = sel;
+            break;
+          }
+        } catch {}
+      }
+      if (responses.length === 0) return { state: 'none', hasContent: false, modelSelector: '' };
+
+      const lastResponse = responses[responses.length - 1];
+      let card = null;
+      for (const sel of processingCardSels) {
+        try {
+          const cards = typeof lastResponse.querySelectorAll === 'function'
+            ? Array.from(lastResponse.querySelectorAll(sel))
+            : [];
+          if (cards.length > 0) {
+            card = cards[cards.length - 1];
+            break;
+          }
+        } catch {}
+      }
+      if (!card) return { state: 'none', hasContent: false, modelSelector: '' };
+
+      const isCompleted = /\bcompleted\b/i.test(String(card.className || ''))
+        || Boolean(card.querySelector?.('gem-button.open-button button, .actions button'));
+      return {
+        state: isCompleted ? 'card_completed' : 'card_in_progress',
+        hasContent: false,
+        modelSelector,
+      };
+    },
+    { mSels: modelSels, drSels, cSels: contentSels, cardSels }
+  ).catch(() => ({ state: 'none', hasContent: false, modelSelector: '' }));
+
+  const initial = await inspectState();
+  if (initial.state === 'panel_open') return { status: 'already_open' };
+  if (initial.state === 'none') return { status: 'none' };
+  if (initial.state === 'card_in_progress') {
+    throw new Error('Deep Research 仍在研究中，请等待报告生成完成后再点击回传');
+  }
+
+  // state === 'card_completed': click the Open button inside the latest <model-response>
+  const lastLoc = initial.modelSelector && typeof page.locator === 'function'
+    ? page.locator(initial.modelSelector).last()
+    : null;
+  let openBtn = null;
+  if (lastLoc) {
+    for (const sel of openBtnSels) {
+      try {
+        const loc = lastLoc.locator(sel).first();
+        if ((await loc.count()) > 0 && (await loc.isVisible().catch(() => false))) {
+          openBtn = loc;
+          break;
+        }
+      } catch {}
+    }
+  }
+  if (!openBtn) {
+    throw new Error('未找到 Deep Research 报告的 Open 按钮，请手动点开报告后重试');
+  }
+
+  await openBtn.click({ timeout: 2500 }).catch(() => openBtn.evaluate((el) => el.click()));
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, pollMs));
+    const snap = await inspectState();
+    if (snap.state === 'panel_open' && snap.hasContent) {
+      return { status: 'opened' };
+    }
+  }
+
+  throw new Error('已尝试打开 Deep Research 报告但加载超时，请手动点击 Open 后重试');
+}
+
 /**
  * Full right -> left harvest flow: optional summarize turn -> stream settled check ->
  * lossless image/SVG + optional Canvas panel extraction -> GFM Markdown -> disk persistence.
@@ -930,6 +1050,9 @@ export async function harvestLatestResponse(page, options, deps) {
 
   emitProgress(summarizeFirst ? '⏳ 正在等待汇总完成...' : '⏳ 正在等待 Gemini 输出完成...');
   await waitForStreamSettled(page, selectors, config.harvester, { minResponseCount });
+
+  emitProgress('📖 正在检测报告视图...');
+  await ensureDeepResearchPanelReady(page, selectors);
 
   emitProgress('📦 正在无损提取原图、Canvas 与规范...');
   const minDim = config.harvester?.minImageDimensionPx ?? 64;
