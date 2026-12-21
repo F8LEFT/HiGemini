@@ -1,7 +1,7 @@
 {
   "name": "hi-gemini",
   "displayName": "Hi Gemini",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Hi Gemini: zero-quota dual-mode Antigravity ⇄ Gemini Web bridge with In-Page Floating Pill HUD, native MCP App console, and Debug Port launcher wizard.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

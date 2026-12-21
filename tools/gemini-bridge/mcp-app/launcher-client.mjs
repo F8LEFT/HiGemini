@@ -7,7 +7,7 @@ import { z } from 'zod';
 
 const $ = (id) => document.getElementById(id);
 
-const app = new App({ name: 'Hi Gemini', version: '2.1.0' }, {});
+const app = new App({ name: 'Hi Gemini', version: '2.2.0' }, {});
 
 let isConnected = false;
 let pendingUrl = '';
