@@ -492,6 +492,7 @@ export function inferCanvasExtension({ title = '', langId = '', isCode = false, 
 }
 
 export async function extractCanvasFromDom(page, selectors) {
+  const modelSels = selectors.gemini?.modelResponse || ['model-response'];
   const panelSels = selectors.gemini?.canvasPanel || [];
   const contentSels = selectors.gemini?.canvasContent || [];
   const titleSels = selectors.gemini?.canvasTitle || [];
@@ -500,7 +501,7 @@ export async function extractCanvasFromDom(page, selectors) {
   if (panelSels.length === 0) return null;
 
   const readCanvasSnapshot = async () => page.evaluate(
-    ({ pSels, cSels, tSels }) => {
+    ({ mSels, pSels, cSels, tSels }) => {
       const isVisible = (el) => {
         if (!el) return false;
         const st = getComputedStyle(el);
@@ -508,20 +509,94 @@ export async function extractCanvasFromDom(page, selectors) {
         const r = el.getBoundingClientRect();
         return r.width > 120 && r.height > 120;
       };
+      const isInlineSelector = (sel) => /inline-preview|immersive-entry-chip/i.test(sel);
 
-      let panel = null;
-      let panelSelector = '';
-      for (const sel of pSels) {
+      // Lock onto the latest <model-response> when present so stale Canvas cards
+      // from earlier turns never leak into non-Canvas follow-up replies.
+      let responses = [];
+      let modelSelector = '';
+      for (const sel of mSels) {
         try {
-          const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
-          if (matches.length > 0) {
-            panel = matches[matches.length - 1];
-            panelSelector = sel;
+          const found = document.querySelectorAll(sel);
+          if (found.length > 0) {
+            responses = Array.from(found);
+            modelSelector = sel;
             break;
           }
         } catch {}
       }
-      if (!panel) return { panelFound: false, panelSelector: '', data: null };
+
+      let panel = null;
+      let panelSelector = '';
+      let panelInLastResponse = false;
+
+      if (responses.length > 0) {
+        const lastResponse = responses[responses.length - 1];
+        const hasCanvasMarker = pSels.some((sel) => {
+          try {
+            if (typeof lastResponse.querySelector === 'function' && lastResponse.querySelector(sel)) {
+              return true;
+            }
+            if (typeof lastResponse.querySelectorAll === 'function' && lastResponse.querySelectorAll(sel).length > 0) {
+              return true;
+            }
+            return false;
+          } catch {
+            return false;
+          }
+        });
+        if (!hasCanvasMarker) {
+          return { panelFound: false, panelSelector: '', modelSelector: '', panelInLastResponse: false, data: null };
+        }
+
+        // 1. Prefer inline Canvas panels strictly inside lastResponse
+        for (const sel of pSels) {
+          try {
+            const list = typeof lastResponse.querySelectorAll === 'function'
+              ? Array.from(lastResponse.querySelectorAll(sel)).filter(isVisible)
+              : [];
+            if (list.length > 0) {
+              panel = list[list.length - 1];
+              panelSelector = sel;
+              panelInLastResponse = true;
+              break;
+            }
+          } catch {}
+        }
+
+        // 2. Wide-screen desktop fallback: allow non-inline side immersive panel ONLY because
+        //    lastResponse itself contains a Canvas marker/entry chip.
+        if (!panel) {
+          for (const sel of pSels) {
+            if (isInlineSelector(sel)) continue;
+            try {
+              const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+              if (matches.length > 0) {
+                panel = matches[matches.length - 1];
+                panelSelector = sel;
+                panelInLastResponse = false;
+                break;
+              }
+            } catch {}
+          }
+        }
+      } else {
+        // Standalone fallback when no model-response wrapper exists
+        for (const sel of pSels) {
+          try {
+            const matches = Array.from(document.querySelectorAll(sel)).filter(isVisible);
+            if (matches.length > 0) {
+              panel = matches[matches.length - 1];
+              panelSelector = sel;
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      if (!panel) {
+        return { panelFound: false, panelSelector: '', modelSelector: '', panelInLastResponse: false, data: null };
+      }
 
       let title = '';
       for (const sel of tSels) {
@@ -545,7 +620,13 @@ export async function extractCanvasFromDom(page, selectors) {
               if (val.length > 0) {
                 const langId = typeof m?.getLanguageId === 'function' ? String(m.getLanguageId() || '') : '';
                 const isCode = !/^(markdown|plaintext)$/i.test(langId);
-                return { panelFound: true, panelSelector, data: { title, langId, isCode, rawText: val, rawHtml: '' } };
+                return {
+                  panelFound: true,
+                  panelSelector,
+                  modelSelector,
+                  panelInLastResponse,
+                  data: { title, langId, isCode, rawText: val, rawHtml: '' },
+                };
               }
             }
           }
@@ -567,17 +648,27 @@ export async function extractCanvasFromDom(page, selectors) {
           }
         } catch {}
       }
-      if (!contentEl) return { panelFound: true, panelSelector, data: null };
+      if (!contentEl) {
+        return { panelFound: true, panelSelector, modelSelector, panelInLastResponse, data: null };
+      }
 
       const isCode = /code-immersive|xap-code-editor|view-lines|cm-content|pre/i.test(`${panel.tagName} ${contentEl.tagName} ${contentEl.className}`);
       const rawText = (contentEl.value !== undefined ? contentEl.value : contentEl.innerText || '').trim();
       const rawHtml = contentEl.innerHTML || '';
-      if (!rawText) return { panelFound: true, panelSelector, data: null };
+      if (!rawText) {
+        return { panelFound: true, panelSelector, modelSelector, panelInLastResponse, data: null };
+      }
 
-      return { panelFound: true, panelSelector, data: { title, langId: '', isCode, rawText, rawHtml } };
+      return {
+        panelFound: true,
+        panelSelector,
+        modelSelector,
+        panelInLastResponse,
+        data: { title, langId: '', isCode, rawText, rawHtml },
+      };
     },
-    { pSels: panelSels, cSels: contentSels, tSels: titleSels }
-  ).catch(() => ({ panelFound: false, panelSelector: '', data: null }));
+    { mSels: modelSels, pSels: panelSels, cSels: contentSels, tSels: titleSels }
+  ).catch(() => ({ panelFound: false, panelSelector: '', modelSelector: '', panelInLastResponse: false, data: null }));
 
   const firstVisibleTab = async (panelLoc, tabSels) => {
     if (!panelLoc || tabSels.length === 0) return null;
@@ -604,7 +695,9 @@ export async function extractCanvasFromDom(page, selectors) {
   // Step B: If an inline Canvas panel is visible in Preview mode with lazy-loaded Monaco,
   // temporarily click the Code tab to trigger Monaco load, poll up to 3s, then restore Preview.
   if (initial.panelFound && initial.panelSelector && typeof page.locator === 'function' && codeTabSels.length > 0) {
-    const panelLoc = page.locator(initial.panelSelector).last();
+    const panelLoc = (initial.panelInLastResponse && initial.modelSelector)
+      ? page.locator(initial.modelSelector).last().locator(initial.panelSelector).last()
+      : page.locator(initial.panelSelector).last();
     const codeTab = await firstVisibleTab(panelLoc, codeTabSels);
     if (codeTab) {
       const previewTab = await firstVisibleTab(panelLoc, previewTabSels);

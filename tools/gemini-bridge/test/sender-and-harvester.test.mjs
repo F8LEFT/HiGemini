@@ -753,3 +753,86 @@ test('extractCanvasFromDom clicks Code tab to lazy-load Monaco when Preview mode
     globalThis.getComputedStyle = prevGetComputedStyle;
   }
 });
+
+test('extractCanvasFromDom scopes Canvas detection strictly to the latest model-response turn', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const prevDoc = globalThis.document;
+  const prevWin = globalThis.window;
+  const prevGetComputedStyle = globalThis.getComputedStyle;
+  try {
+    const staleHtml = '<!DOCTYPE html><html><body>Stale Turn 1 Canvas</body></html>';
+    const freshHtml = '<!DOCTYPE html><html><body>Turn 2 Prototype</body></html>';
+    const makePanel = (title) => ({
+      tagName: 'INLINE-PREVIEW',
+      className: 'ng-star-inserted',
+      getBoundingClientRect: () => ({ width: 612, height: 808 }),
+      querySelector: (sel) => (sel === '.title-container .title' ? { textContent: title } : null),
+    });
+
+    const stalePanel = makePanel('Hi Gemini Canvas Smoke Test');
+    const freshPanel = makePanel('Turn 2 Prototype');
+
+    const turn1 = {
+      querySelectorAll: (sel) => (sel === 'inline-preview' ? [stalePanel] : []),
+      querySelector: (sel) => (sel === 'inline-preview' ? stalePanel : null),
+    };
+    const turn2Empty = {
+      querySelectorAll: () => [],
+      querySelector: () => null,
+    };
+    const turn2WithCanvas = {
+      querySelectorAll: (sel) => (sel === 'inline-preview' ? [freshPanel] : []),
+      querySelector: (sel) => (sel === 'inline-preview' ? freshPanel : null),
+    };
+
+    globalThis.getComputedStyle = () => ({ display: 'block', visibility: 'visible', opacity: '1' });
+    const mockPage = { evaluate: async (fn, arg) => fn(arg) };
+
+    // Case A: turn1 has stale Canvas + live Monaco model, turn2 is pure text -> must return null
+    globalThis.document = {
+      querySelectorAll: (sel) => {
+        if (sel === 'model-response') return [turn1, turn2Empty];
+        if (sel === 'inline-preview') return [stalePanel];
+        return [];
+      },
+      querySelector: () => null,
+    };
+    globalThis.window = {
+      monaco: {
+        editor: {
+          getModels: () => [{ getValue: () => staleHtml, getLanguageId: () => 'html' }],
+        },
+      },
+    };
+    const staleResult = await extractCanvasFromDom(mockPage, selectors);
+    assert.equal(staleResult, null, 'Must NOT harvest stale Canvas from an earlier turn');
+
+    // Case B: turn2 itself contains a Canvas -> extracts turn2 Canvas normally
+    globalThis.document = {
+      querySelectorAll: (sel) => {
+        if (sel === 'model-response') return [turn1, turn2WithCanvas];
+        if (sel === 'inline-preview') return [stalePanel, freshPanel];
+        return [];
+      },
+      querySelector: () => null,
+    };
+    globalThis.window = {
+      monaco: {
+        editor: {
+          getModels: () => [
+            { getValue: () => staleHtml, getLanguageId: () => 'html' },
+            { getValue: () => freshHtml, getLanguageId: () => 'html' },
+          ],
+        },
+      },
+    };
+    const freshResult = await extractCanvasFromDom(mockPage, selectors);
+    assert.ok(freshResult);
+    assert.equal(freshResult.title, 'Turn 2 Prototype');
+    assert.equal(freshResult.rawText, freshHtml);
+  } finally {
+    globalThis.document = prevDoc;
+    globalThis.window = prevWin;
+    globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});
