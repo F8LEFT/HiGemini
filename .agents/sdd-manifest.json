@@ -1,0 +1,102 @@
+{
+  "schemaVersion": "1.0",
+  "projectName": "HiGemini",
+  "archetype": "plugin-or-cli",
+  "stackSummary": "Node.js ESM + playwright-core CDP + MCP App (esbuild) + Shadow DOM HUD",
+  "contextBundles": {
+    "constitution": {
+      "label": "🏛️ 核心宪章",
+      "files": [
+        "AGENTS.md",
+        "docs/constitution.md",
+        "docs/architecture.md"
+      ],
+      "defaultForPresets": [
+        "architecture"
+      ]
+    },
+    "specTemplates": {
+      "label": "📄 Spec模板",
+      "files": [
+        "specs/README.md",
+        "specs/_templates/spec.md"
+      ],
+      "defaultForPresets": [
+        "planning"
+      ]
+    }
+  },
+  "monitoredPaths": {
+    "l4Constitution": [
+      "AGENTS.md",
+      "docs/constitution.md",
+      "docs/architecture.md",
+      ".agents/sdd-manifest.json",
+      "tools/gemini-bridge/config/sdd-blueprint.md"
+    ],
+    "pureCoreDomain": [
+      "tools/gemini-bridge/src/context-sanitizer.mjs",
+      "tools/gemini-bridge/src/transcript-parser.mjs",
+      "tools/gemini-bridge/src/sdd-manifest-schema.mjs",
+      "tools/gemini-bridge/src/repo-inspector.mjs"
+    ],
+    "contracts": [
+      "plugin/hi-gemini/**",
+      "tools/gemini-bridge/config/prompts.json",
+      "tools/gemini-bridge/config/bridge.config.json"
+    ],
+    "migrations": [
+      "tools/gemini-bridge/src/session-store.mjs"
+    ]
+  },
+  "monitoredKeywords": {
+    "domainRedLines": [
+      "/browser",
+      "noDefaults",
+      "innerHTML",
+      "DOMParser",
+      "clipboard_hash",
+      "exposeBinding",
+      "addInitScript"
+    ],
+    "l3L4Escalation": [
+      "breaking change",
+      "重构核心域",
+      "修改契约",
+      "Lifecycle Hook",
+      "MCP schema",
+      "CDP attach"
+    ],
+    "gateCommands": [
+      "npm --prefix tools/gemini-bridge test",
+      "node --test",
+      "build:mcp-app",
+      "install:plugin",
+      "scripts/doctor.sh",
+      "start-bridge.mjs --check"
+    ]
+  },
+  "uiPrototype": {
+    "enabled": false,
+    "carrier": "none",
+    "routePattern": null,
+    "viewports": [],
+    "requiredStates": [],
+    "designTokensSummary": "",
+    "antiPatterns": []
+  },
+  "executionWorkflow": {
+    "layerOrder": [
+      "pure-core",
+      "state-and-daemon",
+      "hud-and-mcp-app",
+      "plugin-sync-and-tests"
+    ],
+    "contractSyncCmd": "npm --prefix tools/gemini-bridge run build:mcp-app && npm --prefix tools/gemini-bridge run install:plugin",
+    "verifyCommands": [
+      "npm --prefix tools/gemini-bridge test",
+      "npm --prefix tools/gemini-bridge run build:mcp-app",
+      "npm --prefix tools/gemini-bridge run check"
+    ]
+  }
+}

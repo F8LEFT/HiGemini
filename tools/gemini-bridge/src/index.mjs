@@ -61,6 +61,30 @@ export function loadConfigs() {
   return { config, selectors, promptsConfig };
 }
 
+export function createPageOperationGuard() {
+  const activeOps = new WeakMap();
+  return {
+    getActiveOp(page) {
+      return page ? (activeOps.get(page) || null) : null;
+    },
+    async runExclusive(page, opType, fn) {
+      if (page && activeOps.has(page)) {
+        const current = activeOps.get(page);
+        const label = current === 'send' ? '发送' : (current === 'harvest' ? '收割回传' : current);
+        throw new Error(`当前标签页正在执行${label}操作，请等待完成后再试`);
+      }
+      if (page) activeOps.set(page, opType);
+      try {
+        return await fn();
+      } finally {
+        if (page && activeOps.get(page) === opType) {
+          activeOps.delete(page);
+        }
+      }
+    },
+  };
+}
+
 const pagePinnedSessions = new WeakMap();
 
 function getLiveAntigravityConversation(runtime) {
@@ -427,6 +451,8 @@ export async function startBridge(options = {}) {
     };
   };
 
+  const pageOpGuard = createPageOperationGuard();
+
   const handlers = {
     getState: async ({ page, data }) => getInitialState(page, data?.pageUrl || ''),
 
@@ -542,7 +568,7 @@ export async function startBridge(options = {}) {
     prepareSddInit: async ({ page, data }) => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
-      return createSddInitAttachmentFile(targetWsRoot);
+      return createSddInitAttachmentFile(targetWsRoot, { tmpDir: globalPaths.tmpDir });
     },
 
     listWorkspaceFiles: async ({ page, data }) => {
@@ -616,7 +642,7 @@ export async function startBridge(options = {}) {
       };
     },
 
-    sendPrompt: async ({ page, data }) => {
+    sendPrompt: async ({ page, data }) => pageOpGuard.runExclusive(page, 'send', async () => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
       pushProgress(page, '⏳ 正在发送图文...', 'info').catch(() => {});
@@ -646,9 +672,9 @@ export async function startBridge(options = {}) {
         });
         throw err;
       }
-    },
+    }),
 
-    harvestLatest: async ({ page, data }) => {
+    harvestLatest: async ({ page, data }) => pageOpGuard.runExclusive(page, 'harvest', async () => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
       try {
@@ -687,7 +713,7 @@ export async function startBridge(options = {}) {
         });
         throw err;
       }
-    },
+    }),
   };
 
   const watchedPages = new WeakSet();
@@ -1143,7 +1169,7 @@ export async function startBridge(options = {}) {
         const targetWsRoot = typeof body?.workspaceRoot === 'string' && body.workspaceRoot.trim()
           ? path.resolve(body.workspaceRoot.trim())
           : workspaceRoot;
-        const result = createSddInitAttachmentFile(targetWsRoot);
+        const result = createSddInitAttachmentFile(targetWsRoot, { tmpDir: globalPaths.tmpDir });
         sendJson(200, { ok: true, ...result });
       } catch (err) {
         sendJson(500, { ok: false, error: err?.message || String(err) });

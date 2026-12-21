@@ -1,9 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import { readActiveSession } from './session-store.mjs';
 import { neutralizeHandoffPrompt, sanitizeContextForWeb } from './context-sanitizer.mjs';
-
-export { readActiveSession };
 
 const SYSTEM_TAG_NAMES = [
   'ADDITIONAL_METADATA',

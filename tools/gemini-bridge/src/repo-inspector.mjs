@@ -1,7 +1,7 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { getGlobalBridgePaths } from './session-store.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -388,9 +388,19 @@ export const SDD_INIT_RECOMMENDED_PROMPT =
  * Merges the built-in SDD Meta-Blueprint and current workspace fingerprint into a temporary
  * Markdown attachment under `~/.gemini/hi-gemini/tmp/` without touching the workspace.
  */
+function resolveSddInitTmpDir(explicitTmpDir) {
+  if (typeof explicitTmpDir === 'string' && explicitTmpDir.trim()) {
+    return path.resolve(explicitTmpDir.trim());
+  }
+  const globalDir = process.env.HI_GEMINI_GLOBAL_DIR
+    ? path.resolve(process.env.HI_GEMINI_GLOBAL_DIR)
+    : path.join(os.homedir(), '.gemini', 'hi-gemini');
+  return path.join(globalDir, 'tmp');
+}
+
 export function createSddInitAttachmentFile(workspaceRoot, options = {}) {
   const payload = buildSddInitPayload(workspaceRoot, options);
-  const { tmpDir } = getGlobalBridgePaths();
+  const tmpDir = resolveSddInitTmpDir(options.tmpDir);
   fs.mkdirSync(tmpDir, { recursive: true });
   const now = Number.isFinite(options.now) ? options.now : Date.now();
   const filename = `sdd-init-context-${now}.md`;

@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  bridge-ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: tools/gemini-bridge/package-lock.json
+
+      - name: Install dependencies
+        working-directory: tools/gemini-bridge
+        run: npm ci
+
+      - name: Build MCP App bundles
+        working-directory: tools/gemini-bridge
+        run: npm run build:mcp-app
+
+      - name: Run syntax check on core & HUD scripts
+        working-directory: tools/gemini-bridge
+        run: |
+          node --check hud/hud.js
+          for f in src/*.mjs; do node --check "$f"; done
+
+      - name: Run unit & architectural guardrail tests
+        working-directory: tools/gemini-bridge
+        run: npm test

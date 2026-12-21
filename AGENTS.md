@@ -1,0 +1,23 @@
+# HiGemini Engineering Rules
+
+Authoritative docs live in [docs/constitution.md](docs/constitution.md), [docs/architecture.md](docs/architecture.md), [specs/README.md](specs/README.md), and [.agents/sdd-manifest.json](.agents/sdd-manifest.json). Keep this file <= 30 lines; read full docs before L3/L4 changes.
+
+## Non-Negotiable Architecture & Host Safety Rules
+1. **Zero Agent Browser Quota**: Never invoke Antigravity's `/browser` sub-agent; connect directly via `playwright-core` CDP (`19222` Mode A primary; `19223` Mode B explicit fallback only, no silent auto-popup).
+2. **Host Non-Intrusion**: Pass `{ noDefaults: true }` to `connectOverCDP` (never override OS/host color scheme); forbid `BrowserContext`-level `addInitScript` or `exposeBinding`; attach and inject HUD only on verified `gemini.google.com` targets.
+3. **Trusted Types & Pure Core**: `tools/gemini-bridge/hud/hud.js` forbids `innerHTML`, `outerHTML`, `insertAdjacentHTML`, and `DOMParser`; L1 pure modules (`context-sanitizer`, `transcript-parser`, `sdd-manifest-schema`, `repo-inspector`) forbid `playwright-core`, DOM, or `session-store` imports (enforced by `domain-purity.test.mjs`).
+4. **Non-Blocking HUD & Stateless Clipboard**: Keep HUD offset (`top: 58px`) without mutating Gemini native DOM and expand popovers downward within viewport bounds; zero background clipboard polling or disk hash files (read on-demand only while `UI走查` is expanded).
+5. **Global State & Gateway-Safe Attachments**: Store runtime state in `~/.gemini/hi-gemini/` via atomic writes (write to `<workspace>/.antigravity/specs/` only on harvest); maintain 1:1 session isolation and upload selected transcripts (`>=1` turn) as sanitized `.md` attachments.
+6. **Fail-Closed Path Sandbox**: Reject `..` traversal, external absolute paths, and `.env*` or credential files across `@项目` bundlers and SDD manifest loaders.
+
+## Tiered Change Workflow (L1–L4, see [specs/README.md](specs/README.md))
+- **L1 (Pure Bugfix / Tiny Tweak)**: Confirm root cause (`file:line`), write a Regression-First test (fails without fix), minimal diff -> single commit `fix(...)`.
+- **L2 (Bugfix + Bounded Enhancement)**: Confirm Mini-Plan (boundaries, Non-Goals, fallback/rollback) -> **split commits** (`fix(...)` first, then `feat(...)`) + regression & boundary tests.
+- **L3 (Standard Feature)**: `specs/<NNN-feature>/spec.md` (sign-off) -> `plan.md` -> `tasks.md` -> Implement (`pure-core` -> `state-and-daemon` -> `hud-and-mcp-app` -> `plugin-sync-and-tests`) with Git Checkpoints -> update [specs/README.md](specs/README.md).
+- **L4 (Architecture / Host Boundary / Constitution)**: Update [docs/constitution.md](docs/constitution.md), [docs/architecture.md](docs/architecture.md), and [.agents/sdd-manifest.json](.agents/sdd-manifest.json) first + update guardrail tests before business code.
+
+## Mandatory Verification & Sync Gates
+- **Syntax & Unit/Guardrail Tests**: `node --check <modified-files>` and `npm --prefix tools/gemini-bridge test` (includes `domain-purity.test.mjs`).
+- **MCP App Build** (when MCP App UI/server changes): `npm --prefix tools/gemini-bridge run build:mcp-app`.
+- **Plugin & Daemon Sync** (when `plugin/`, skills, hooks, or daemon runtime change): `npm --prefix tools/gemini-bridge run install:plugin` and `npm --prefix tools/gemini-bridge run check`.
+- **Environment & Live Smoke Check** (cross-layer CDP/HUD/harvester changes): run `./scripts/doctor.sh` and verify Mode A daemon readiness.

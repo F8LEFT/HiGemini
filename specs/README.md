@@ -1,0 +1,23 @@
+# HiGemini 规范驱动开发索引（L1–L4 分级变更规范）
+
+本项目采用精简版规范驱动开发（Spec-Driven Development），所有迭代遵循 [AGENTS.md](../AGENTS.md)、[docs/constitution.md](../docs/constitution.md) 与 [docs/architecture.md](../docs/architecture.md)（插件定位为功能性开发协同工具，免除独立 `design-system.md` 与 UI 原型门禁）。
+
+---
+
+## 分级变更规范（L1–L4）
+
+| 级别 | 适用场景 | 规格与确认要求 | 验证与提交纪律 |
+| :--- | :--- | :--- | :--- |
+| **L1：纯 Bugfix / 微小交互修正** | 明确缺陷修复、选择器/提示词微调、HUD 弹层定位小修；**不改 RPC/Manifest 契约、不触碰 CDP 附着隔离规则** | **不建 `specs/` 目录**；确认 **① 根因（`file:line`）② 最小改动面 ③ 回归用例** 后直接实施 | **Regression-First**：先写回退必败单测 + `npm --prefix tools/gemini-bridge test`；单次提交 `fix(...): ...` |
+| **L2：Bugfix + 局部小增强** | 修 Bug 同时附带局部增强（如新增摘要标签、Tooltip 浮层、超时容错优化），不新增顶层子系统或破坏持久化结构 | 对话内确认 **Mini-Plan（改动边界、异常降级、Non-Goals、回滚方式）** | **强制拆分提交（先 `fix(...)` 止血，再 `feat(...)` 增强）**；必要时重跑 `build:mcp-app` / `install:plugin` 并重启守护进程核验 |
+| **L3：标准 Feature** | 新协同能力、新 MCP 工具/面板卡片、收割器新资产类型、跨层 RPC 与会话状态扩展 | 执行标准三步文档流：`specs/<NNN-slug>/spec.md（签收） → plan.md → tasks.md → 按依赖序实现` | 按 `pure-core → state-and-daemon → hud-and-mcp-app → plugin-sync-and-tests` 推进 + 全量单测 + Mode A 实机冒烟 + 更新路线图 |
+| **L4：架构 / 宿主边界 / 宪章变更** | 修改 CDP 连接方式、宿主安全边界、L1 纯净域划分、`.agents/sdd-manifest.json` 结构或核心工程红线 | **宪章与护栏先行**：先更新 [docs/constitution.md](../docs/constitution.md)、[docs/architecture.md](../docs/architecture.md) 与 [.agents/sdd-manifest.json](../.agents/sdd-manifest.json) | 优先更新 `domain-purity.test.mjs` 等架构守卫单测，确认通过后再改业务代码并完成全链路回归 |
+
+---
+
+## 里程碑路线图（Milestone Roadmap）
+
+| 编号 | Feature / 阶段 | 核心范围 | 当前状态 |
+| :--- | :--- | :--- | :--- |
+| **000** | `Core Dual-Mode Bridge & HUD` | Mode A(`19222` + `noDefaults`) / Mode B 兜底、1:1 会话隔离、MCP App 双入口、按需剪贴板灯箱、按轮勾选摘要与网关脱敏转附件 | **已完成（`76` 项单测通过 + Mode A 日常实机运行）** |
+| **001** | `SDD Meta-Blueprint & Self-Hosting` | 内置 `sdd-blueprint.md`、Manifest 沙箱校验、仓库嗅探器、HUD 四路动态监测、`/apply-gemini` 三路分诊及 `HiGemini` 自身宪章与静态守卫落地 | **已完成（Pass 2 宪章、静态守卫与 CI 同构门禁已落盘）** |
