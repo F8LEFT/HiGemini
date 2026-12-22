@@ -346,8 +346,6 @@ export async function triggerOsClickAt(options = {}) {
   const jxa = [
     'function run(argv) {',
     '  ObjC.import("CoreGraphics");',
-    '  const app = Application.currentApplication();',
-    '  app.includeStandardAdditions = true;',
     '  const tx = Number(argv[0]);',
     '  const ty = Number(argv[1]);',
     '  const allowed = argv.slice(2).map(s => String(s || "").toLowerCase()).filter(Boolean);',
@@ -386,13 +384,13 @@ export async function triggerOsClickAt(options = {}) {
     '      const pt = { x: cx + (tx - cx) * (i / steps), y: cy + (ty - cy) * (i / steps) };',
     '      const moveEv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);',
     '      $.CGEventPost($.kCGHIDEventTap, moveEv);',
-    '      app.delay(0.012);',
+    '      delay(0.012);',
     '    }',
     '  }',
     '  const targetPt = { x: tx, y: ty };',
     '  const downEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseDown, targetPt, $.kCGMouseButtonLeft);',
     '  $.CGEventPost($.kCGHIDEventTap, downEv);',
-    '  app.delay(0.03);',
+    '  delay(0.03);',
     '  const upEv = $.CGEventCreateMouseEvent(null, $.kCGEventLeftMouseUp, targetPt, $.kCGMouseButtonLeft);',
     '  $.CGEventPost($.kCGHIDEventTap, upEv);',
     '  return "OK:" + frontApp;',
@@ -617,7 +615,7 @@ export async function writeClipboardFilePaths(filePaths = [], options = {}) {
         if (!url || url.isNil()) return 'ERR:invalid_url';
         arr.addObject(url);
       }
-      pb.clearContents();
+      pb.clearContents;
       return pb.writeObjects(arr) ? 'OK' : 'ERR:write_objects_failed';
     }
   `;
@@ -668,7 +666,7 @@ export async function writeClipboardImageFile(filePath, options = {}) {
       }
       if (!pngData || pngData.isNil()) return 'ERR:png_encode_failed';
       const pb = $.NSPasteboard.generalPasteboard;
-      pb.clearContents();
+      pb.clearContents;
       return pb.setDataForType(pngData, $.NSPasteboardTypePNG) ? 'OK' : 'ERR:set_data_failed';
     }
   `;

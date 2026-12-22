@@ -385,6 +385,8 @@ test('triggerOsClickAt validates coordinates, enforces frontmost & window bounds
   assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
   assert.ok(capturedArgs[3].includes('CGEventCreateMouseEvent'));
   assert.ok(capturedArgs[3].includes('CGEventPost'));
+  assert.ok(capturedArgs[3].includes('delay(0.012)') && capturedArgs[3].includes('delay(0.03)'), 'JXA must use global delay()');
+  assert.ok(!capturedArgs[3].includes('app.delay('), 'JXA must NOT call app.delay()');
   assert.deepEqual(capturedArgs.slice(4), ['1050', '780', 'Antigravity']);
   assert.deepEqual(okRes, {
     ok: true,
@@ -620,6 +622,8 @@ test('writeClipboardFilePaths and writeClipboardImageFile pass paths via JXA arg
   assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
   assert.ok(capturedArgs[3].includes('fileURLWithPath'));
   assert.ok(capturedArgs[3].includes('writeObjects'));
+  assert.ok(capturedArgs[3].includes('pb.clearContents;'), 'JXA must access pb.clearContents as a property');
+  assert.ok(!capturedArgs[3].includes('pb.clearContents()'), 'JXA must NOT invoke pb.clearContents()');
   assert.deepEqual(capturedArgs.slice(4), ['/tmp/shot.png', '/tmp/notes.md']);
 
   assert.equal(
@@ -646,6 +650,8 @@ test('writeClipboardFilePaths and writeClipboardImageFile pass paths via JXA arg
   assert.equal(capturedCmd, 'osascript');
   assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
   assert.ok(capturedArgs[3].includes('NSPasteboardTypePNG'));
+  assert.ok(capturedArgs[3].includes('pb.clearContents;'), 'JXA must access pb.clearContents as a property');
+  assert.ok(!capturedArgs[3].includes('pb.clearContents()'), 'JXA must NOT invoke pb.clearContents()');
   assert.deepEqual(capturedArgs.slice(4), ['/tmp/shot.png']);
 
   assert.equal(
