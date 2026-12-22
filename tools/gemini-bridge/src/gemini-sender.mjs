@@ -301,7 +301,7 @@ export function classifyGeminiNetworkUrl(url, method = 'GET') {
   return null;
 }
 
-const REFUSAL_FALLBACK_RE = /我只是一个(?:语言模型|文本\s*AI)|超出了我的程序逻辑范畴|I(?:'m| am) (?:just )?a (?:language model|text-based AI)/i;
+const REFUSAL_FALLBACK_RE = /我只是一个(?:语言模型|文本\s*AI)|超出了我的程序逻辑范畴|你已停止(?:生成|此回复|回答)|已停止(?:生成|回答)|You stopped this response|I(?:'m| am) (?:just )?a (?:language model|text-based AI)/i;
 
 /**
  * Captures a lightweight read-only snapshot of Gemini's latest model-response DOM
@@ -362,7 +362,12 @@ export async function captureResponseProgressSnapshot(page, selectors = null) {
     if (!snap || snap.supported !== true) return null;
     return {
       ...snap,
-      isRefusalFallback: Boolean(snap.snippet && REFUSAL_FALLBACK_RE.test(snap.snippet)),
+      isRefusalFallback: Boolean(
+        snap.textLength > 0
+        && snap.textLength <= 120
+        && snap.snippet
+        && REFUSAL_FALLBACK_RE.test(snap.snippet)
+      ),
     };
   } catch {
     return null;
@@ -394,18 +399,129 @@ function isIntermediateResumeEntry(entry) {
   return Boolean(entry && entry.state === 'finished' && entry.status === 308);
 }
 
+function disposeActivePageMonitor(page) {
+  if (!page || typeof page !== 'object') return false;
+  const existing = activePageMonitors.get(page);
+  if (existing && typeof existing.dispose === 'function') {
+    existing.dispose();
+    return true;
+  }
+  return false;
+}
+
 /**
- * Observes Gemini upload and StreamGenerate requests for a single send attempt and
- * persists sanitized timing/status diagnostics to `~/.gemini/hi-gemini/last_send_network.json`.
+ * Classifies Gemini post-stop `batchexecute` RPCs used to synchronize conversation state
+ * after clicking the native Stop button (`NkpXw` stop -> `hNvQHb` cursor/state reload).
  */
-export function createSendNetworkMonitor(page, meta = {}) {
-  if (page && typeof page === 'object') {
-    const existing = activePageMonitors.get(page);
-    if (existing && typeof existing.dispose === 'function') {
-      existing.dispose();
-    }
+export function classifyPostStopRpcUrl(url) {
+  const rawUrl = String(url || '');
+  if (!rawUrl || !/batchexecute/i.test(rawUrl)) return null;
+  if (/[?&]rpcids=[^&]*\bNkpXw\b/.test(rawUrl)) return 'stop';
+  if (/[?&]rpcids=[^&]*\bhNvQHb\b/.test(rawUrl)) return 'sync';
+  if (/[?&]rpcids=[^&]*\b(?:VxUbXb|aPya6c)\b/.test(rawUrl)) return 'aux';
+  return null;
+}
+
+/**
+ * Interrupts any in-flight Gemini generation using a native trusted click on the stop button,
+ * then waits for the 4-condition stability gate:
+ *  1. Stop button gone/invisible
+ *  2. Input box visible & editable
+ *  3. Post-stop `batchexecute` RPCs settled (`NkpXw` stop -> `hNvQHb` cursor/state reload)
+ *  4. Settle buffer elapsed with no re-appeared stop button or new in-flight post-stop RPC
+ */
+export async function interruptActiveGenerationIfNeeded(page, selectors = {}, options = {}) {
+  const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(200, options.timeoutMs) : 8000;
+  const settleBufferMs = Number.isFinite(options.settleBufferMs) ? Math.max(0, options.settleBufferMs) : 350;
+  const postStopSyncGraceMs = Number.isFinite(options.postStopSyncGraceMs) ? Math.max(0, options.postStopSyncGraceMs) : 900;
+  const pollIntervalMs = Number.isFinite(options.pollIntervalMs) ? Math.max(20, options.pollIntervalMs) : 120;
+  const stopSelectors = Array.isArray(selectors?.gemini?.stopButton) && selectors.gemini.stopButton.length > 0
+    ? selectors.gemini.stopButton
+    : ["button[aria-label*='Stop' i]", "button[aria-label*='停止']", 'button.stop-button', "button[data-test-id='stop-button']"];
+  const inputSelectors = Array.isArray(selectors?.gemini?.input) && selectors.gemini.input.length > 0
+    ? selectors.gemini.input
+    : ["rich-textarea div[contenteditable='true']", "div[contenteditable='true'][role='textbox']"];
+
+  disposeActivePageMonitor(page);
+
+  const stopFound = await findFirstVisibleLocator(page, stopSelectors, 400);
+  if (!stopFound) {
+    return { interrupted: false, alreadyIdle: true, settled: true, sawStopRpc: false, syncRpcFinished: false };
   }
 
+  const canObserve = Boolean(typeof page?.on === 'function' && typeof page?.off === 'function');
+  const inFlight = new Set();
+  const kindByRequest = new WeakMap();
+  let sawStopRpc = false;
+  let stopRpcFinishedAt = 0;
+  let syncRpcFinished = false;
+
+  const onRequest = (req) => {
+    if (!req) return;
+    const url = typeof req.url === 'function' ? req.url() : '';
+    const kind = classifyPostStopRpcUrl(url);
+    if (!kind) return;
+    inFlight.add(req);
+    kindByRequest.set(req, kind);
+    if (kind === 'stop') sawStopRpc = true;
+  };
+  const onDone = (req) => {
+    if (!req || !inFlight.has(req)) return;
+    inFlight.delete(req);
+    const kind = kindByRequest.get(req);
+    if (kind === 'stop') stopRpcFinishedAt = Date.now();
+    if (kind === 'sync') syncRpcFinished = true;
+  };
+
+  if (canObserve) {
+    page.on('request', onRequest);
+    page.on('requestfinished', onDone);
+    page.on('requestfailed', onDone);
+  }
+
+  try {
+    try {
+      await stopFound.locator.click({ timeout: 3000 });
+    } catch {
+      return { interrupted: false, alreadyIdle: false, settled: false, sawStopRpc, syncRpcFinished };
+    }
+
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const stillStopping = await findFirstVisibleLocator(page, stopSelectors, 80);
+      const inputReady = stillStopping ? null : await findFirstVisibleLocator(page, inputSelectors, 80);
+      const waitingForSync = sawStopRpc && !syncRpcFinished && (stopRpcFinishedAt === 0 || Date.now() - stopRpcFinishedAt < postStopSyncGraceMs);
+      if (!stillStopping && inputReady && inFlight.size === 0 && !waitingForSync) {
+        if (settleBufferMs > 0) {
+          await new Promise((r) => setTimeout(r, settleBufferMs));
+        }
+        const stopReappeared = await findFirstVisibleLocator(page, stopSelectors, 80);
+        const reWaitingForSync = sawStopRpc && !syncRpcFinished && (stopRpcFinishedAt === 0 || Date.now() - stopRpcFinishedAt < postStopSyncGraceMs);
+        if (!stopReappeared && inFlight.size === 0 && !reWaitingForSync) {
+          return { interrupted: true, alreadyIdle: false, settled: true, sawStopRpc, syncRpcFinished };
+        }
+      }
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    return { interrupted: true, alreadyIdle: false, settled: false, sawStopRpc, syncRpcFinished };
+  } finally {
+    if (canObserve) {
+      page.off('request', onRequest);
+      page.off('requestfinished', onDone);
+      page.off('requestfailed', onDone);
+    }
+  }
+}
+
+/**
+ * Observes Gemini upload and StreamGenerate requests for a single send attempt.
+ * Disk persistence to `~/.gemini/hi-gemini/last_send_network.json` is gated by `persistToDisk`.
+ */
+export function createSendNetworkMonitor(page, meta = {}) {
+  disposeActivePageMonitor(page);
+
+  const persistToDisk = meta.persistToDisk !== false;
   const canObserve = Boolean(typeof page?.on === 'function' && typeof page?.off === 'function');
   const startTimeMs = Date.now();
   const entries = [];
@@ -618,7 +734,9 @@ export function createSendNetworkMonitor(page, meta = {}) {
   function persist(status, extra = {}) {
     currentStatus = status;
     const snapshot = buildSnapshot(status, extra);
-    writeSendNetworkSnapshot(meta.workspaceRoot, snapshot);
+    if (persistToDisk) {
+      writeSendNetworkSnapshot(meta.workspaceRoot, snapshot);
+    }
     return snapshot;
   }
 
@@ -1529,6 +1647,16 @@ export async function sendToGemini(page, payload, deps) {
   const fallbackInterChannelDelayMs = Number.isFinite(config.sender?.fallbackInterChannelDelayMs)
     ? config.sender.fallbackInterChannelDelayMs
     : 200;
+  const enableNetworkDebugLog = Boolean(
+    config.sender?.enableNetworkDebugLog || process.env.HI_GEMINI_NETWORK_DEBUG === '1'
+  );
+  const interruptSettleBufferMs = Number.isFinite(config.sender?.interruptSettleBufferMs)
+    ? config.sender.interruptSettleBufferMs
+    : 350;
+  const postStopSyncGraceMs = Number.isFinite(config.sender?.postStopSyncGraceMs)
+    ? config.sender.postStopSyncGraceMs
+    : 900;
+  const shouldInterruptActiveGeneration = Boolean(payload?.interruptActiveGeneration);
 
   const attachments = Array.isArray(payload?.attachments) && payload.attachments.length > 0
     ? payload.attachments
@@ -1683,6 +1811,7 @@ export async function sendToGemini(page, payload, deps) {
   writeSendDebugSnapshot(workspaceRoot, debugSnapshot);
 
   let networkMonitor = null;
+  let interruptResult = null;
   try {
     // 1. Session URL routing
     if (!skipSessionRouting) {
@@ -1706,6 +1835,15 @@ export async function sendToGemini(page, payload, deps) {
       }
     }
 
+    // 1.5 Optional native interrupt & 4-condition post-stop sync settle before interacting with input
+    if (shouldInterruptActiveGeneration) {
+      interruptResult = await interruptActiveGenerationIfNeeded(page, selectors, {
+        timeoutMs: 8000,
+        settleBufferMs: interruptSettleBufferMs,
+        postStopSyncGraceMs,
+      });
+    }
+
     // 2. Locate Gemini input box
     const inputFound = await findFirstVisibleLocator(page, selectors.gemini?.input || [], 12000);
     if (!inputFound) {
@@ -1716,12 +1854,16 @@ export async function sendToGemini(page, payload, deps) {
     const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
     const toolActivated = Boolean(toolState.toolActivated);
 
-    // 4. Unified attachment upload (primary: native "+" -> filechooser single batch; fallback: hidden input / paste)
-    networkMonitor = createSendNetworkMonitor(page, {
-      workspaceRoot,
-      conversationId,
-      attachmentCount: attachments.length + extraDocFiles.length,
-    });
+    // 4. Unified attachment upload (ephemeral upload listener when attachments exist; disk logging only when debug flag enabled)
+    const totalAttachments = attachments.length + extraDocFiles.length;
+    if (enableNetworkDebugLog || totalAttachments > 0) {
+      networkMonitor = createSendNetworkMonitor(page, {
+        workspaceRoot,
+        conversationId,
+        attachmentCount: totalAttachments,
+        persistToDisk: enableNetworkDebugLog,
+      });
+    }
     const uploadResult = await uploadFilesUnified(
       page,
       inputFound.locator,
@@ -1741,20 +1883,22 @@ export async function sendToGemini(page, payload, deps) {
     // 5. Insert text via native focus/clear/insertText + micro-pause, then click send with trusted events
     if (promptText.trim().length > 0) {
       await insertTextIntoInput(page, inputFound.locator, promptText, { preSendPauseMs });
-      networkMonitor.markPhase('textInsertedAt');
+      if (networkMonitor) networkMonitor.markPhase('textInsertedAt');
     }
-    const pendingUploadsAtSendClick = networkMonitor.getUploadState().activeCount;
+    const pendingUploadsAtSendClick = networkMonitor ? networkMonitor.getUploadState().activeCount : 0;
     const responseBaseline = await captureResponseProgressSnapshot(page, selectors);
-    networkMonitor.markPhase('sendClickedAt', {
-      pendingUploadsAtSendClick,
-      uploadChannel: uploadResult.channel,
-    });
+    if (networkMonitor) {
+      networkMonitor.markPhase('sendClickedAt', {
+        pendingUploadsAtSendClick,
+        uploadChannel: uploadResult.channel,
+      });
+    }
     const sendInfo = await clickSendOrEnter(page, selectors, 6000, {
       networkMonitor,
       postEnabledSettleMs: uploadResult.count > 0 ? Math.min(250, uploadSettleBufferMs) : 0,
       inputLocator: inputFound.locator,
     });
-    networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
+    if (networkMonitor) networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
 
     // 6. Session binding & counter update
     if (conversationId) {
@@ -1808,14 +1952,20 @@ export async function sendToGemini(page, payload, deps) {
       uploadChannel: uploadResult.channel,
       uploadSettled: uploadResult.settled,
       pendingUploadsAtSendClick,
-      networkDiagPath: lastSendNetworkPath,
+      networkDebugEnabled: enableNetworkDebugLog,
+      ...(enableNetworkDebugLog ? { networkDiagPath: lastSendNetworkPath } : {}),
       toolActivated,
+      interruptedActiveGeneration: Boolean(interruptResult?.interrupted),
       finishedAt: new Date().toISOString(),
     });
-    networkMonitor.watchPostSendStream(networkPostSendWatchMs, {
-      baselineResponseCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
-      selectors,
-    });
+    if (enableNetworkDebugLog && networkMonitor) {
+      networkMonitor.watchPostSendStream(networkPostSendWatchMs, {
+        baselineResponseCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
+        selectors,
+      });
+    } else if (networkMonitor) {
+      networkMonitor.dispose();
+    }
 
     const parts = [];
     if (uploadResult.count > 0) parts.push(`含 ${uploadResult.count} 个附件`);
@@ -1827,11 +1977,15 @@ export async function sendToGemini(page, payload, deps) {
       sentVia: sendInfo.sentVia,
       uploadChannel: uploadResult.channel,
       attachmentCount: uploadResult.count,
+      responseBaselineCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
+      interruptedActiveGeneration: Boolean(interruptResult?.interrupted),
       message: `✅ 已发送至 Gemini${parts.length > 0 ? `（${parts.join('，')}）` : ''}${warnSuffix}`,
     };
   } catch (err) {
     if (networkMonitor) {
-      networkMonitor.persist('failed', { error: err?.message || String(err) });
+      if (enableNetworkDebugLog) {
+        networkMonitor.persist('failed', { error: err?.message || String(err) });
+      }
       networkMonitor.dispose();
     }
     writeSendDebugSnapshot(workspaceRoot, {

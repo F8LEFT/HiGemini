@@ -40,6 +40,14 @@
     <button type="button" class="ag-min-btn" id="ag-minimize-btn" title="最小化到侧边圆标">—</button>
   </div>
 
+  <!-- 按需浮现的生成状态与一键中断重发副胶囊 (Sub-Pill) -->
+  <div class="ag-gen-subpill" id="ag-gen-subpill" data-stage="hidden" hidden="hidden" role="status" aria-live="polite">
+    <span class="ag-subpill-status" id="ag-subpill-status"></span>
+    <span class="ag-subpill-sep" id="ag-subpill-sep"></span>
+    <button type="button" class="ag-subpill-action" id="ag-subpill-action">⏹ 中断重发</button>
+    <button type="button" class="ag-subpill-dismiss" id="ag-subpill-dismiss" hidden="hidden" aria-label="关闭重试提示" title="关闭">✕</button>
+  </div>
+
   <!-- 最小化侧边圆标 -->
   <button type="button" class="ag-orb" id="ag-orb-btn" hidden="hidden" title="点击展开 Hi Gemini">✦</button>
 
@@ -154,7 +162,6 @@
         <span class="ag-micro-hint" id="ag-image-hint" hidden="hidden"></span>
       </div>
       <div class="ag-footer-right">
-        <button type="button" class="ag-retry-plain-btn" id="ag-retry-plain-btn" hidden="hidden" title="不附带日志与附件，仅重发上一句纯文本提问（用于卡蓝点止损接续）">↺ 裸问重试</button>
         <button type="button" class="ag-cancel-btn" id="ag-collapse-btn">收起</button>
         <button type="button" class="ag-send-btn" id="ag-send-btn">
           <span id="ag-send-label">🚀 发送</span>

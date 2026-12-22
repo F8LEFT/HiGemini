@@ -118,6 +118,11 @@
   const harvestBtn = $('ag-harvest-btn');
   const minimizeBtn = $('ag-minimize-btn');
   const orbBtn = $('ag-orb-btn');
+  const genSubpill = $('ag-gen-subpill');
+  const subpillStatus = $('ag-subpill-status');
+  const subpillSep = $('ag-subpill-sep');
+  const subpillAction = $('ag-subpill-action');
+  const subpillDismiss = $('ag-subpill-dismiss');
   const toastEl = $('ag-toast');
   const toastText = $('ag-toast-text');
   const toastClose = $('ag-toast-close');
@@ -171,7 +176,6 @@
   const thumbs = $('ag-thumbs');
   const imageHint = $('ag-image-hint');
   const collapseBtn = $('ag-collapse-btn');
-  const retryPlainBtn = $('ag-retry-plain-btn');
   const sendBtn = $('ag-send-btn');
   const sendLabel = $('ag-send-label');
   const thumbPreview = $('ag-thumb-preview');
@@ -194,6 +198,28 @@
   const MAX_FILE_BYTES = 100 * 1024 * 1024;
   const MAX_VIDEO_BYTES = 2 * 1024 * 1024 * 1024;
   const CLIPBOARD_POLL_INTERVAL_MS = 900;
+  const WATCHDOG_POLL_MS = 900;
+  const WATCHDOG_GRACE_MS = 4000;
+  const WATCHDOG_WARN_MS = 20000;
+  const WATCHDOG_MAX_MS = 240000;
+  const REFUSAL_FALLBACK_RE = /我只是一个(?:语言模型|文本\s*AI)|超出了我的程序逻辑范畴|你已停止(?:生成|此回复|回答)|已停止(?:生成|回答)|You stopped this response|I(?:'m| am) (?:just )?a (?:language model|text-based AI)/i;
+  const STOP_BUTTON_SELECTORS = [
+    "button[aria-label*='Stop response']",
+    "button[aria-label*='Stop generating']",
+    "button[aria-label*='Stop' i]",
+    "button[aria-label*='停止']",
+    'button.stop-button',
+    "button[data-test-id='stop-button']",
+  ];
+
+  let watchdogTimer = null;
+  const watchdog = {
+    stage: 'hidden',
+    startedAt: 0,
+    baselineResponseCount: 0,
+    sawStopBtn: false,
+    hasFirstToken: false,
+  };
 
   const state = {
     mode: 'B',
@@ -456,10 +482,10 @@
       state.selectedTurnIds = null;
       state.intentModeId = 'none';
       state.lastSentUserInput = '';
+      stopGenerationWatchdog({ hide: true });
       renderPills();
       syncDensityButton();
       syncClipboardWatcher();
-      syncRetryPlainButton();
     }
     if (Number.isFinite(next.defaultTurns)) {
       state.defaultTurns = next.defaultTurns;
@@ -1943,7 +1969,7 @@
     state.busyKind = 'send';
     sendBtn.disabled = true;
     harvestBtn.disabled = true;
-    syncRetryPlainButton();
+    stopGenerationWatchdog({ hide: true });
     sendLabel.textContent = '⏳ 发送中…';
     // Collapse drawer & hide #ag-backdrop BEFORE Playwright interacts with Gemini's input/send button
     setWsPopoverOpen(false);
@@ -1969,6 +1995,7 @@
       if (res && res.state) applyServerState(res.state);
       if (text.trim().length > 0) {
         state.lastSentUserInput = text.trim();
+        startGenerationWatchdog(res && res.responseBaselineCount);
       }
       promptInput.value = '';
       autoResizeTextarea();
@@ -2032,7 +2059,6 @@
       state.busyKind = '';
       sendBtn.disabled = false;
       harvestBtn.disabled = false;
-      syncRetryPlainButton();
       scheduleButtonRestore(2500);
     }
   }
@@ -2068,31 +2094,206 @@
       state.busyKind = '';
       harvestBtn.disabled = false;
       sendBtn.disabled = false;
-      syncRetryPlainButton();
       scheduleButtonRestore(2500);
     }
   }
 
-  function syncRetryPlainButton() {
-    if (!retryPlainBtn) return;
-    const hasLast = Boolean(state.lastSentUserInput && state.lastSentUserInput.trim());
-    retryPlainBtn.hidden = !hasLast;
-    retryPlainBtn.disabled = state.busy || !hasLast;
+  function isDomElementVisible(el) {
+    if (!el) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch {
+      return false;
+    }
   }
 
-  async function handleRetryPlain() {
+  function probeGeminiGenerationDom() {
+    let stopBtnVisible = false;
+    const scope = document.querySelector('input-area-v2') || document;
+    for (const sel of STOP_BUTTON_SELECTORS) {
+      try {
+        const btn = scope.querySelector(sel);
+        if (btn && isDomElementVisible(btn)) {
+          stopBtnVisible = true;
+          break;
+        }
+      } catch {}
+    }
+
+    let nodes = [];
+    try {
+      nodes = Array.from(document.querySelectorAll('model-response'));
+    } catch {}
+    const responseCount = nodes.length;
+    const hasNewResponse = responseCount > watchdog.baselineResponseCount;
+    let textLength = 0;
+    let isRefusalFallback = false;
+    if (hasNewResponse && responseCount > 0) {
+      const last = nodes[responseCount - 1];
+      const rawText = last ? String(last.innerText || '').trim() : '';
+      const stripped = rawText.replace(/^Gemini\s+said\s*/i, '').trim();
+      textLength = stripped.length;
+      isRefusalFallback = textLength > 0 && textLength <= 120 && REFUSAL_FALLBACK_RE.test(stripped);
+    }
+
+    return {
+      stopBtnVisible,
+      responseCount,
+      hasNewResponse,
+      textLength,
+      hasText: textLength > 0,
+      isRefusalFallback,
+    };
+  }
+
+  function renderSubpill() {
+    if (!genSubpill || !subpillStatus || !subpillAction) return;
+    const stage = watchdog.stage || 'hidden';
+    const visible = stage === 'generating' || stage === 'warning' || stage === 'retrying' || stage === 'recovery';
+    genSubpill.hidden = !visible;
+    genSubpill.setAttribute('data-stage', stage);
+    if (shell) shell.setAttribute('data-subpill', String(visible));
+    if (!visible) return;
+
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - watchdog.startedAt) / 1000));
+    if (stage === 'generating') {
+      subpillStatus.textContent = `⏳ 生成中 ${elapsedSec}s`;
+      if (subpillSep) subpillSep.hidden = false;
+      subpillAction.hidden = false;
+      subpillAction.disabled = state.busy;
+      subpillAction.textContent = '⏹ 中断重发';
+      if (subpillDismiss) subpillDismiss.hidden = true;
+    } else if (stage === 'warning') {
+      subpillStatus.textContent = `⚠️ 等待首字 ${elapsedSec}s`;
+      if (subpillSep) subpillSep.hidden = false;
+      subpillAction.hidden = false;
+      subpillAction.disabled = state.busy;
+      subpillAction.textContent = '⏹ 中断并裸问重发';
+      if (subpillDismiss) subpillDismiss.hidden = true;
+    } else if (stage === 'retrying') {
+      subpillStatus.textContent = '🔄 正在中断并重新发送…';
+      if (subpillSep) subpillSep.hidden = true;
+      subpillAction.hidden = true;
+      subpillAction.disabled = true;
+      if (subpillDismiss) subpillDismiss.hidden = true;
+    } else if (stage === 'recovery') {
+      subpillStatus.textContent = '⚠️ 未正常回复';
+      if (subpillSep) subpillSep.hidden = false;
+      subpillAction.hidden = false;
+      subpillAction.disabled = state.busy;
+      subpillAction.textContent = '↺ 裸问重发';
+      if (subpillDismiss) subpillDismiss.hidden = false;
+    }
+  }
+
+  function stopGenerationWatchdog(options = {}) {
+    if (watchdogTimer) {
+      clearInterval(watchdogTimer);
+      watchdogTimer = null;
+    }
+    if (options.hide !== false) {
+      watchdog.stage = 'hidden';
+      watchdog.startedAt = 0;
+      watchdog.sawStopBtn = false;
+      watchdog.hasFirstToken = false;
+      renderSubpill();
+    }
+  }
+
+  function tickGenerationWatchdog() {
+    if (watchdog.stage === 'hidden' || watchdog.stage === 'retrying' || watchdog.stage === 'recovery') return;
+    const elapsed = Date.now() - watchdog.startedAt;
+    if (elapsed >= WATCHDOG_MAX_MS) {
+      stopGenerationWatchdog({ hide: false });
+      if (!watchdog.hasFirstToken) {
+        watchdog.stage = 'recovery';
+        renderSubpill();
+      } else {
+        stopGenerationWatchdog({ hide: true });
+      }
+      return;
+    }
+
+    const snap = probeGeminiGenerationDom();
+    if (snap.stopBtnVisible) {
+      watchdog.sawStopBtn = true;
+    }
+    if (snap.hasNewResponse && snap.hasText && !snap.isRefusalFallback) {
+      watchdog.hasFirstToken = true;
+    }
+
+    if (!snap.stopBtnVisible && (watchdog.sawStopBtn || snap.hasNewResponse || elapsed >= 2500)) {
+      if (snap.isRefusalFallback || !watchdog.hasFirstToken) {
+        stopGenerationWatchdog({ hide: false });
+        watchdog.stage = 'recovery';
+        renderSubpill();
+        return;
+      }
+      stopGenerationWatchdog({ hide: true });
+      return;
+    }
+
+    if (elapsed < WATCHDOG_GRACE_MS) {
+      watchdog.stage = 'grace';
+    } else if (elapsed >= WATCHDOG_WARN_MS && !watchdog.hasFirstToken) {
+      watchdog.stage = 'warning';
+    } else {
+      watchdog.stage = 'generating';
+    }
+    renderSubpill();
+  }
+
+  function startGenerationWatchdog(baselineResponseCount) {
+    stopGenerationWatchdog({ hide: true });
+    if (!state.lastSentUserInput || !state.lastSentUserInput.trim()) return;
+    let fallbackCount = 0;
+    try {
+      fallbackCount = document.querySelectorAll('model-response').length;
+    } catch {}
+    watchdog.startedAt = Date.now();
+    watchdog.baselineResponseCount = Number.isInteger(baselineResponseCount) ? baselineResponseCount : fallbackCount;
+    watchdog.sawStopBtn = false;
+    watchdog.hasFirstToken = false;
+    watchdog.stage = 'grace';
+    renderSubpill();
+    watchdogTimer = setInterval(tickGenerationWatchdog, WATCHDOG_POLL_MS);
+  }
+
+  async function handleRetryPlain(options = {}) {
     if (state.busy) return;
     const retryText = (state.lastSentUserInput || '').trim();
     if (!retryText) return;
+    const fromSubpill = Boolean(options && options.fromSubpill);
+    const interruptActiveGeneration = Boolean(options && options.interruptActiveGeneration);
     state.busy = true;
     state.busyKind = 'send';
     sendBtn.disabled = true;
     harvestBtn.disabled = true;
-    syncRetryPlainButton();
+    if (fromSubpill) {
+      if (watchdogTimer) {
+        clearInterval(watchdogTimer);
+        watchdogTimer = null;
+      }
+      watchdog.stage = 'retrying';
+      renderSubpill();
+    } else {
+      stopGenerationWatchdog({ hide: true });
+    }
     setWsPopoverOpen(false);
     setPopoverOpen(false);
     setExpanded(false);
-    showToast('⏳ 正在纯文本重发上一句（不重复附带日志/附件）…', 'info', 0);
+    showToast(
+      interruptActiveGeneration
+        ? '⏳ 正在中断当前生成并纯文本重发上一句…'
+        : '⏳ 正在纯文本重发上一句（不重复附带日志/附件）…',
+      'info',
+      0
+    );
     try {
       const res = await rpc('sendPrompt', {
         intentModeId: 'none',
@@ -2107,18 +2308,30 @@
         includeGitDiff: false,
         sentBundleKeys: [],
         geminiTool: '',
+        interruptActiveGeneration,
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
-      showToast('✅ 已纯文本重发上一句（不重复上传附件）', 'success', 3500);
+      startGenerationWatchdog(res && res.responseBaselineCount);
+      showToast(
+        interruptActiveGeneration
+          ? '✅ 已中断并纯文本重发上一句'
+          : '✅ 已纯文本重发上一句（不重复上传附件）',
+        'success',
+        3500
+      );
     } catch (err) {
+      if (fromSubpill) {
+        watchdog.stage = 'recovery';
+        renderSubpill();
+      }
       showToast(`裸问重试失败: ${err.message || err}`, 'error', 6500);
     } finally {
       state.busy = false;
       state.busyKind = '';
       sendBtn.disabled = false;
       harvestBtn.disabled = false;
-      syncRetryPlainButton();
+      renderSubpill();
       scheduleButtonRestore(2500);
     }
   }
@@ -2158,7 +2371,7 @@
     try {
       const res = await rpc('newChat', {});
       state.lastSentUserInput = '';
-      syncRetryPlainButton();
+      stopGenerationWatchdog({ hide: true });
       if (res && res.state) applyServerState(res.state);
       showToast(res && res.message ? res.message : '已新建空白 Gemini 会话', 'info', 3000);
     } catch (err) {
@@ -2189,7 +2402,15 @@
   });
 
   harvestBtn.addEventListener('click', handleHarvest);
-  if (retryPlainBtn) retryPlainBtn.addEventListener('click', handleRetryPlain);
+  if (subpillAction) {
+    subpillAction.addEventListener('click', () => {
+      const shouldInterrupt = watchdog.stage === 'generating' || watchdog.stage === 'warning';
+      handleRetryPlain({ fromSubpill: true, interruptActiveGeneration: shouldInterrupt });
+    });
+  }
+  if (subpillDismiss) {
+    subpillDismiss.addEventListener('click', () => stopGenerationWatchdog({ hide: true }));
+  }
   sendBtn.addEventListener('click', handleSend);
 
   minimizeBtn.addEventListener('click', () => setMinimized(true));
@@ -2514,6 +2735,9 @@
     hideHoverPreview();
     hidePathTooltip();
   }, { capture: true, passive: true });
+  window.addEventListener('pagehide', () => {
+    stopGenerationWatchdog({ hide: true });
+  });
   window.addEventListener('resize', () => {
     hideHoverPreview();
     hidePathTooltip();
@@ -2548,7 +2772,7 @@
   syncDensityButton();
   syncContextControls();
   syncHarvestButton();
-  syncRetryPlainButton();
+  renderSubpill();
   if (payload.initialState) applyServerState(payload.initialState);
   rpc('getState', { pageUrl: location.href })
     .then((res) => {

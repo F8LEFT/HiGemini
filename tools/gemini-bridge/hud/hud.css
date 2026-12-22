@@ -472,6 +472,122 @@
   display: none;
 }
 
+/* On-demand Generation Watchdog Sub-Pill (6px below main pill bar) */
+.ag-gen-subpill {
+  position: fixed;
+  top: 100px;
+  left: 50%;
+  transform: translateX(-50%);
+  height: 28px;
+  padding: 0 8px 0 10px;
+  border-radius: 999px;
+  max-width: calc(100vw - 48px);
+  background: var(--ag-pill-bg);
+  backdrop-filter: blur(14px) saturate(160%);
+  -webkit-backdrop-filter: blur(14px) saturate(160%);
+  border: 1px solid var(--ag-border);
+  box-shadow: var(--ag-shadow-pill);
+  color: var(--ag-text);
+  font-size: 11.5px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+  pointer-events: auto;
+  z-index: 3;
+  transition: background 140ms ease, border-color 140ms ease, color 140ms ease, opacity 140ms ease;
+}
+
+.ag-gen-subpill[hidden],
+.ag-shell[data-expanded="true"] .ag-gen-subpill,
+.ag-shell[data-minimized="true"] .ag-gen-subpill {
+  display: none;
+}
+
+.ag-gen-subpill[data-stage="warning"],
+.ag-gen-subpill[data-stage="recovery"] {
+  background: var(--ag-amber-bg);
+  border-color: var(--ag-amber-border);
+  color: var(--ag-amber-fg);
+}
+
+.ag-gen-subpill[data-stage="retrying"] {
+  opacity: 0.85;
+}
+
+.ag-subpill-status {
+  white-space: nowrap;
+}
+
+.ag-subpill-sep {
+  width: 1px;
+  height: 12px;
+  background: currentColor;
+  opacity: 0.25;
+  flex-shrink: 0;
+}
+
+.ag-subpill-sep[hidden] {
+  display: none;
+}
+
+.ag-subpill-action {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 110ms ease, opacity 110ms ease;
+}
+
+.ag-subpill-action[hidden] {
+  display: none;
+}
+
+.ag-subpill-action:hover:not(:disabled) {
+  background: var(--ag-surface-hover);
+}
+
+.ag-subpill-action:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.ag-subpill-dismiss {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-family: inherit;
+  font-size: 11px;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  opacity: 0.72;
+  transition: opacity 110ms ease, background 110ms ease;
+}
+
+.ag-subpill-dismiss[hidden] {
+  display: none;
+}
+
+.ag-subpill-dismiss:hover {
+  opacity: 1;
+  background: var(--ag-surface-hover);
+}
+
 /* Micro-status Floating Toast */
 .ag-toast {
   position: fixed;
@@ -494,6 +610,10 @@
   gap: 8px;
   pointer-events: auto;
   z-index: 5;
+}
+
+.ag-shell[data-subpill="true"]:not([data-expanded="true"]) .ag-toast {
+  top: 134px;
 }
 
 .ag-shell[data-expanded="true"] .ag-toast {
@@ -1882,36 +2002,6 @@
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.ag-retry-plain-btn {
-  appearance: none;
-  border: 1px solid var(--ag-border);
-  background: var(--ag-surface);
-  color: var(--ag-text);
-  font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
-  height: 30px;
-  padding: 0 10px;
-  border-radius: 999px;
-  white-space: nowrap;
-  cursor: pointer;
-  transition: background 110ms ease, border-color 110ms ease, color 110ms ease, opacity 110ms ease;
-}
-
-.ag-retry-plain-btn[hidden] {
-  display: none;
-}
-
-.ag-retry-plain-btn:hover:not(:disabled) {
-  border-color: var(--ag-accent);
-  color: var(--ag-accent);
-}
-
-.ag-retry-plain-btn:disabled {
-  opacity: 0.5;
-  cursor: not-allowed;
 }
 
 .ag-cancel-btn {

@@ -59,7 +59,8 @@
     "imageUploadTimeoutMs": 15000,
     "navigationTimeoutMs": 20000,
     "newUrlCaptureTimeoutMs": 20000,
-    "contextAsFileThreshold": 0
+    "contextAsFileThreshold": 0,
+    "enableNetworkDebugLog": false
   },
   "harvester": {
     "streamStableMs": 1500,

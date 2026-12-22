@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, classifyGeminiNetworkUrl, createContextNotesFile, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, createContextNotesFile, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -1575,6 +1575,7 @@ test('sendToGemini uses native filechooser single batch, triple stability gate, 
         minNetworkObserveMs: 120,
         preSendPauseMs: 20,
         networkPostSendWatchMs: 5000,
+        enableNetworkDebugLog: true,
       },
       transcript: { minTurns: 0, maxTurns: 10 },
     };
@@ -1727,6 +1728,7 @@ test('sendToGemini fails fast on upload network error without clicking send and 
         minNetworkObserveMs: 0,
         preSendPauseMs: 0,
         networkPostSendWatchMs: 0,
+        enableNetworkDebugLog: true,
       },
       transcript: { minTurns: 0, maxTurns: 10 },
     };
@@ -1897,6 +1899,7 @@ test('sendToGemini holds gate across Scotty HTTP 308 resume chunks, waits for Pr
         minNetworkObserveMs: 120,
         preSendPauseMs: 10,
         networkPostSendWatchMs: 5000,
+        enableNetworkDebugLog: true,
       },
       transcript: { minTurns: 0, maxTurns: 10 },
     };
@@ -2038,4 +2041,303 @@ test('createSendNetworkMonitor tracks DOM TTFT and flags refusal fallback while 
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
+});
+
+test('bridge.config.json defaults enableNetworkDebugLog to false and production send writes zero last_send_network.json while still enforcing upload gate', async () => {
+  const bridgeCfg = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/bridge.config.json'), 'utf8'));
+  assert.equal(bridgeCfg.sender?.enableNetworkDebugLog, false);
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prod-net-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prod-net-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const prevDebugEnv = process.env.HI_GEMINI_NETWORK_DEBUG;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  delete process.env.HI_GEMINI_NETWORK_DEBUG;
+
+  try {
+    const csvPath = path.join(tmpWs, 'metrics.csv');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let menuOpen = false;
+    let previewCount = 0;
+    let uploadDone = false;
+    let sendSawUploadDone = false;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel === "button[aria-label*='Upload & tools']") return 1;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return 1;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel === "button[aria-label*='Upload & tools']") return true;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return true;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        if (sel === "button[aria-label*='Upload & tools']") menuOpen = true;
+        else if (sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') menuOpen = false;
+        else if (sel === 'button.send-button') sendSawUploadDone = uploadDone;
+      },
+      async evaluate() { return false; },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatProdDefault',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async waitForEvent() {
+        return {
+          async setFiles(files) {
+            previewCount += files.length;
+            const req = {
+              url: () => 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/ProcessFile',
+              method: () => 'POST',
+            };
+            emit('request', req);
+            setTimeout(() => {
+              emit('response', { request: () => req, status: () => 200 });
+              uploadDone = true;
+              emit('requestfinished', req);
+            }, 50);
+          },
+        };
+      },
+      context: () => ({ newCDPSession: async () => ({ send: async () => {}, detach: async () => {} }) }),
+      keyboard: { insertText: async () => {}, press: async () => {} },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async (_fn, arg) => {
+        if (arg && Array.isArray(arg.resSels)) {
+          return { supported: true, responseCount: 4, textLength: 10, snippet: 'ok', stopBtnVisible: false };
+        }
+        return { previewCount, loadingCount: 0, errorCount: 0, scoped: true };
+      },
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 3000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 10,
+        minNetworkObserveMs: 80,
+        preSendPauseMs: 0,
+        enableNetworkDebugLog: false,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const res = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '生产默认无网络落盘', turns: 0, workspaceAttachmentPaths: ['metrics.csv'] },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.responseBaselineCount, 4);
+    assert.equal(sendSawUploadDone, true, 'Ephemeral upload gate must still wait for ProcessFile 200');
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    assert.equal(fs.existsSync(lastSendNetworkPath), false, 'Production mode must NOT write last_send_network.json');
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    if (prevDebugEnv === undefined) delete process.env.HI_GEMINI_NETWORK_DEBUG;
+    else process.env.HI_GEMINI_NETWORK_DEBUG = prevDebugEnv;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('interruptActiveGenerationIfNeeded clicks stop natively, waits for settle, and skips cleanly when already idle', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+
+  // Case A: stop button visible -> clicks natively, waits until gone & input ready
+  let stopping = true;
+  let untrustedClick = false;
+  const events = [];
+  const pageA = {
+    locator: (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping ? 1 : 0;
+        if (sel.includes('contenteditable')) return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping;
+        if (sel.includes('contenteditable')) return true;
+        return false;
+      },
+      async click() {
+        events.push(`click:${sel}`);
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) {
+          setTimeout(() => { stopping = false; }, 30);
+        }
+      },
+      async evaluate(fn) {
+        return fn({ click: () => { untrustedClick = true; } });
+      },
+    }),
+  };
+
+  const resA = await interruptActiveGenerationIfNeeded(pageA, selectors, { timeoutMs: 1000, settleBufferMs: 20, pollIntervalMs: 20 });
+  assert.deepEqual(resA, { interrupted: true, alreadyIdle: false, settled: true, sawStopRpc: false, syncRpcFinished: false });
+  assert.equal(untrustedClick, false);
+  assert.equal(events.length, 1);
+
+  // Case B: already idle -> skips stop click cleanly
+  const eventsB = [];
+  const pageB = {
+    locator: () => ({
+      first() { return this; },
+      async count() { return 0; },
+      async isVisible() { return false; },
+      async click() { eventsB.push('click'); },
+    }),
+  };
+  const resB = await interruptActiveGenerationIfNeeded(pageB, selectors, { timeoutMs: 500, settleBufferMs: 0, pollIntervalMs: 20 });
+  assert.deepEqual(resB, { interrupted: false, alreadyIdle: true, settled: true, sawStopRpc: false, syncRpcFinished: false });
+  assert.equal(eventsB.length, 0);
+});
+
+test('interruptActiveGenerationIfNeeded waits for post-stop NkpXw -> hNvQHb sync RPC and detaches listeners', async () => {
+  assert.equal(classifyPostStopRpcUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=NkpXw&bl=x'), 'stop');
+  assert.equal(classifyPostStopRpcUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=hNvQHb&bl=x'), 'sync');
+  assert.equal(classifyPostStopRpcUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=VxUbXb&bl=x'), 'aux');
+  assert.equal(classifyPostStopRpcUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=ESY5D&bl=x'), null);
+
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const handlers = { request: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+  const listenerCounts = { request: 0, requestfinished: 0, requestfailed: 0 };
+  const emit = (type, payload) => {
+    for (const fn of [...handlers[type]]) fn(payload);
+  };
+
+  let stopping = true;
+  let syncDone = false;
+  const startMs = Date.now();
+  const page = {
+    on(type, fn) {
+      handlers[type].add(fn);
+      listenerCounts[type] += 1;
+    },
+    off(type, fn) {
+      handlers[type].delete(fn);
+      listenerCounts[type] -= 1;
+    },
+    locator: (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping ? 1 : 0;
+        if (sel.includes('contenteditable')) return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping;
+        if (sel.includes('contenteditable')) return true;
+        return false;
+      },
+      async click() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) {
+          const stopReq = { url: () => 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=NkpXw&bl=x' };
+          emit('request', stopReq);
+          // Stop RPC finishes and DOM button vanishes at 30ms
+          setTimeout(() => {
+            stopping = false;
+            emit('requestfinished', stopReq);
+            // hNvQHb state reload starts 10ms later and finishes 120ms after that
+            setTimeout(() => {
+              const syncReq = { url: () => 'https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=hNvQHb&bl=x' };
+              emit('request', syncReq);
+              setTimeout(() => {
+                syncDone = true;
+                emit('requestfinished', syncReq);
+              }, 120);
+            }, 10);
+          }, 30);
+        }
+      },
+    }),
+  };
+
+  const res = await interruptActiveGenerationIfNeeded(page, selectors, {
+    timeoutMs: 2000,
+    settleBufferMs: 20,
+    postStopSyncGraceMs: 400,
+    pollIntervalMs: 20,
+  });
+  const elapsedMs = Date.now() - startMs;
+
+  assert.equal(syncDone, true, 'Must wait for post-stop hNvQHb reload RPC to complete');
+  assert.ok(elapsedMs >= 150, `Expected settle to wait past hNvQHb (got ${elapsedMs}ms)`);
+  assert.deepEqual(res, { interrupted: true, alreadyIdle: false, settled: true, sawStopRpc: true, syncRpcFinished: true });
+  assert.deepEqual(listenerCounts, { request: 0, requestfinished: 0, requestfailed: 0 });
+});
+
+test('captureResponseProgressSnapshot does not misclassify long normal replies quoting refusal text', async () => {
+  const shortRefusalPage = {
+    evaluate: async () => ({
+      supported: true,
+      responseCount: 3,
+      textLength: 21,
+      snippet: '我只是一个语言模型，无法提供这方面的帮助。',
+      stopBtnVisible: false,
+    }),
+  };
+  const shortSnap = await captureResponseProgressSnapshot(shortRefusalPage);
+  assert.equal(shortSnap?.isRefusalFallback, true);
+
+  const stoppedPage = {
+    evaluate: async () => ({
+      supported: true,
+      responseCount: 3,
+      textLength: 25,
+      snippet: 'You stopped this response',
+      stopBtnVisible: false,
+    }),
+  };
+  const stoppedSnap = await captureResponseProgressSnapshot(stoppedPage);
+  assert.equal(stoppedSnap?.isRefusalFallback, true);
+
+  const longNormalText = '排查结论：当服务端挂满 232 秒超时后，前端会显示“我只是一个语言模型，无法提供这方面的帮助。”作为兜底文案。' + '补充分析细节'.repeat(30);
+  const longNormalPage = {
+    evaluate: async () => ({
+      supported: true,
+      responseCount: 3,
+      textLength: longNormalText.length,
+      snippet: longNormalText.slice(0, 100),
+      stopBtnVisible: false,
+    }),
+  };
+  const longSnap = await captureResponseProgressSnapshot(longNormalPage);
+  assert.equal(longSnap?.isRefusalFallback, false, 'Long normal reply quoting refusal phrase must NOT be flagged as refusal fallback');
 });

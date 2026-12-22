@@ -105,6 +105,10 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-harvest-btn',
     'ag-minimize-btn',
     'ag-orb-btn',
+    'ag-gen-subpill',
+    'ag-subpill-status',
+    'ag-subpill-action',
+    'ag-subpill-dismiss',
     'ag-toast',
     'ag-drawer',
     'ag-drag-overlay',
@@ -151,7 +155,6 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-thumbs',
     'ag-image-hint',
     'ag-collapse-btn',
-    'ag-retry-plain-btn',
     'ag-send-btn',
     'ag-thumb-preview',
     'ag-path-tooltip',
@@ -162,6 +165,7 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     assert.ok(ids.has(requiredId), `Missing expected HUD element #${requiredId}`);
   }
   assert.ok(!ids.has('ag-tp-footer'), '#ag-tp-footer should be merged into #ag-tp-status in header');
+  assert.ok(!ids.has('ag-retry-plain-btn'), '#ag-retry-plain-btn should be removed from drawer now that sub-pill handles retry');
   assert.ok(!/id="ag-file-input"[^>]*accept="image\/\*"/.test(html), '#ag-file-input must not restrict to image/*');
 
   // Verify #ag-thumb-preview and #ag-lightbox live at .ag-shell root, NOT nested inside #ag-drawer
@@ -178,6 +182,7 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
   collectChildrenOfShell(drawerNode);
   const directShellIds = new Set(rootChildren.map((n) => n.attrs?.id).filter(Boolean));
   assert.ok(directShellIds.has('ag-thumb-preview'), '#ag-thumb-preview must be a direct child of .ag-shell');
+  assert.ok(directShellIds.has('ag-gen-subpill'), '#ag-gen-subpill must be a direct child of .ag-shell');
   assert.ok(directShellIds.has('ag-path-tooltip'), '#ag-path-tooltip must be a direct child of .ag-shell');
   assert.ok(directShellIds.has('ag-lightbox'), '#ag-lightbox must be a direct child of .ag-shell');
 
@@ -258,7 +263,13 @@ test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, 
   assert.ok(codeOnly.includes("selectIntentMode('architecture', { toggle: false })"), 'hud.js SDD init must force-enable architecture without toggling off');
   assert.ok(codeOnly.includes('自由提问'), 'hud.js must explain free-chat mode when no template is selected');
   assert.ok(codeOnly.includes('handleRetryPlain') && codeOnly.includes('lastSentUserInput'), 'hud.js must wire plain-text retry button');
-  assert.ok(css.includes('.ag-retry-plain-btn'), 'hud.css must style .ag-retry-plain-btn');
+  assert.ok(codeOnly.includes('startGenerationWatchdog') && codeOnly.includes('stopGenerationWatchdog'), 'hud.js must manage bounded generation watchdog');
+  assert.ok(codeOnly.includes('probeGeminiGenerationDom') && codeOnly.includes('interruptActiveGeneration'), 'hud.js must probe DOM read-only and request native interrupt');
+  assert.ok(codeOnly.includes('WATCHDOG_GRACE_MS') && codeOnly.includes('WATCHDOG_WARN_MS') && codeOnly.includes('WATCHDOG_MAX_MS'), 'hud.js must define watchdog timing thresholds');
+  assert.ok(!css.includes('.ag-retry-plain-btn'), 'hud.css must remove .ag-retry-plain-btn after moving retry to sub-pill');
+  assert.ok(/\.ag-gen-subpill\s*\{[^}]*top:\s*100px[^}]*pointer-events:\s*auto/.test(css), 'hud.css must position .ag-gen-subpill at top: 100px with pointer-events: auto');
+  assert.ok(css.includes('[data-stage="warning"]') && css.includes('[data-stage="recovery"]'), 'hud.css must style warning and recovery sub-pill stages');
+  assert.ok(css.includes('.ag-shell[data-expanded="true"] .ag-gen-subpill') && css.includes('.ag-shell[data-minimized="true"] .ag-gen-subpill'), 'hud.css must hide sub-pill when expanded or minimized');
   assert.ok(css.includes('.ag-ref-bar') && css.includes('.ag-ws-ref-section') && css.includes('.ag-file-chip.ref-file'), 'hud.css must style quick-attach surfaces');
   assert.ok(css.includes('.ag-ref-bar[data-compact="true"]') && css.includes('.ag-ws-ref-src'), 'hud.css must style compact P2 quick-bar and clickable source badges');
   execFileSync(process.execPath, ['--check', jsPath]);
