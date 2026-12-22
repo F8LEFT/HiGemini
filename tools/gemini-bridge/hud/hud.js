@@ -293,6 +293,56 @@
   let clipboardPollInFlight = false;
   let clipboardWatchEpoch = 0;
   let activeHoverAnchor = null;
+  const viewportOrigin = { x: null, y: null, updatedAt: 0 };
+
+  function captureViewportOrigin(e) {
+    if (!e || !e.isTrusted) return;
+    if (!Number.isFinite(e.screenX) || !Number.isFinite(e.clientX)) return;
+    if (!Number.isFinite(e.screenY) || !Number.isFinite(e.clientY)) return;
+    viewportOrigin.x = Math.round(e.screenX - e.clientX);
+    viewportOrigin.y = Math.round(e.screenY - e.clientY);
+    viewportOrigin.updatedAt = Date.now();
+  }
+
+  function getViewportOriginSnapshot() {
+    if (viewportOrigin.x !== null && viewportOrigin.y !== null) {
+      return { x: viewportOrigin.x, y: viewportOrigin.y, calibrated: true };
+    }
+    const sx = Number(window.screenX || 0);
+    const sy = Number(window.screenY || 0);
+    const outerW = Number(window.outerWidth || 0);
+    const outerH = Number(window.outerHeight || 0);
+    const innerW = Number(window.innerWidth || 0);
+    const innerH = Number(window.innerHeight || 0);
+    if (outerW > 0 && outerH > 0 && innerW > 0 && innerH > 0) {
+      const topChrome = Math.max(0, outerH - innerH);
+      const isRightPane = state.mode === 'A' && outerW > innerW + 80;
+      const estX = isRightPane ? sx + (outerW - innerW) : sx + Math.round((outerW - innerW) / 2);
+      const estY = sy + topChrome;
+      return { x: Math.round(estX), y: Math.round(estY), calibrated: false };
+    }
+    return null;
+  }
+
+  function getGeminiComposerScreenPoint() {
+    const el = findGeminiComposerEl();
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const origin = getViewportOriginSnapshot();
+    if (!origin) return null;
+    try {
+      const rect = el.getBoundingClientRect();
+      if (!rect || rect.width <= 4 || rect.height <= 4) return null;
+      const localX = rect.left + Math.min(Math.max(24, rect.width * 0.35), Math.max(24, rect.width - 24));
+      const localY = rect.top + Math.min(Math.max(10, rect.height * 0.5), Math.max(10, rect.height - 8));
+      return {
+        x: Math.round(origin.x + localX),
+        y: Math.round(origin.y + localY),
+        calibrated: Boolean(origin.calibrated),
+      };
+    } catch {
+      return null;
+    }
+  }
 
   // --- Theme Sync ---
   function applyTheme() {
@@ -1999,6 +2049,7 @@
         includeGitDiff: draftIncludeGitDiff,
         sentBundleKeys: draftSelectedBundleKeys,
         geminiTool: draftGeminiTool,
+        viewportOrigin: getViewportOriginSnapshot(),
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
@@ -2040,14 +2091,15 @@
         const summary = res.filledSummary ? `（${res.filledSummary}）` : '';
         const warn = res.warnSuffix || '';
         if (fillText.trim().length > 0) {
-          const domFilled = fillGeminiComposerDom(fillText);
-          sendLabel.textContent = '✅ 已填充';
-          if (domFilled) {
-            showToast(`✅ 已填入 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
-          } else {
-            focusGeminiComposerDom();
-            showToast(res.message || `✅ 提示词已复制到剪贴板${summary}${warn}，请在输入框按 ⌘V + Enter 发送`, 'success', 5000);
-          }
+          const pasteOutcome = await pasteIntoGeminiComposerViaOs({
+            expectedText: fillText,
+            summary,
+            warn,
+            fallbackMessage: res.message,
+            textInsertMethod: res.textInsertMethod,
+          });
+          sendLabel.textContent = pasteOutcome.pasted ? '✅ 已填充' : '📋 已复制';
+          showToast(pasteOutcome.toast, pasteOutcome.kind, pasteOutcome.duration);
         } else {
           focusGeminiComposerDom();
           sendLabel.textContent = '✅ 已填充';
@@ -2155,55 +2207,146 @@
     return null;
   }
 
-  function focusGeminiComposerDom() {
+  function getGeminiComposerText() {
+    const el = findGeminiComposerEl();
+    if (!el) return '';
+    try {
+      return String(el.value || el.innerText || el.textContent || '').trim();
+    } catch {
+      return '';
+    }
+  }
+
+  function focusGeminiComposerDom(options = {}) {
     const el = findGeminiComposerEl();
     if (!el || typeof el.focus !== 'function') return false;
     try {
       el.focus();
+      if (options && options.selectExisting) {
+        const existingText = String(el.value || el.innerText || el.textContent || '').trim();
+        if (existingText.length > 0) {
+          const tag = String(el.tagName || '').toUpperCase();
+          if (tag === 'TEXTAREA' || tag === 'INPUT') {
+            if (typeof el.select === 'function') el.select();
+          } else if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+            const sel = window.getSelection();
+            if (sel) {
+              const range = document.createRange();
+              range.selectNodeContents(el);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+          }
+        }
+      }
       return true;
     } catch {
       return false;
     }
   }
 
-  function fillGeminiComposerDom(text) {
-    const value = String(text || '');
-    if (!value.trim()) return false;
-    const el = findGeminiComposerEl();
-    if (!el) return false;
-    try {
-      if (typeof el.focus === 'function') el.focus();
-      const tag = String(el.tagName || '').toUpperCase();
-      if (tag === 'TEXTAREA' || tag === 'INPUT') {
-        if (typeof el.select === 'function') el.select();
-        document.execCommand('insertText', false, value);
-        return String(el.value || '').trim().length > 0;
-      }
-      if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
-        const sel = window.getSelection();
-        if (sel) {
-          const range = document.createRange();
-          range.selectNodeContents(el);
-          sel.removeAllRanges();
-          sel.addRange(range);
-        }
-      }
-      document.execCommand('insertText', false, value);
-      if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
-        const sel = window.getSelection();
-        if (sel) {
-          const endRange = document.createRange();
-          endRange.selectNodeContents(el);
-          endRange.collapse(false);
-          sel.removeAllRanges();
-          sel.addRange(endRange);
-        }
-      }
-      if (typeof el.focus === 'function') el.focus();
-      return String(el.innerText || el.textContent || '').trim().length > 0;
-    } catch {
-      return false;
+  async function pasteIntoGeminiComposerViaOs(options = {}) {
+    const opts = options || {};
+    const expectedText = String(opts.expectedText || '');
+    const summary = String(opts.summary || '');
+    const warn = String(opts.warn || '');
+    const fallbackMessage = String(opts.fallbackMessage || '');
+    const textInsertMethod = String(opts.textInsertMethod || 'clipboard_only');
+
+    if (textInsertMethod !== 'clipboard_only') {
+      focusGeminiComposerDom();
+      return {
+        pasted: true,
+        alreadyInserted: true,
+        toast: fallbackMessage || `✅ 已填充至 Gemini 输入框${summary}${warn}，请按 Enter 发送`,
+        kind: 'success',
+        duration: 4500,
+      };
     }
+
+    const beforeText = getGeminiComposerText();
+    const clickPoint = getGeminiComposerScreenPoint();
+    if (!clickPoint) {
+      const focused = focusGeminiComposerDom({ selectExisting: beforeText.length > 0 });
+      if (!focused) {
+        return {
+          pasted: false,
+          reason: 'composer_not_found',
+          toast: fallbackMessage || `✅ 提示词已复制到剪贴板${summary}${warn}，请点输入框按 ⌘V + Enter 发送`,
+          kind: 'success',
+          duration: 5500,
+        };
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+
+    const osRes = await rpc('triggerOsPaste', {
+      expectedLen: expectedText.length,
+      ...(clickPoint ? { clickPoint, selectAllBeforePaste: beforeText.length > 0 } : {}),
+      pageUrl: location.href,
+    }).catch((e) => ({ ok: false, reason: 'rpc_error', error: e && e.message ? e.message : String(e) }));
+
+    if (osRes && osRes.ok) {
+      for (let i = 0; i < 5; i += 1) {
+        await new Promise((r) => setTimeout(r, 50));
+        const afterText = getGeminiComposerText();
+        if (afterText.length > 0 && (beforeText.length === 0 || afterText !== beforeText)) {
+          return {
+            pasted: true,
+            reason: 'os_pasted',
+            toast: `✅ 已自动粘贴至 Gemini 输入框${summary}${warn}，请按 Enter 发送`,
+            kind: 'success',
+            duration: 4500,
+          };
+        }
+      }
+      focusGeminiComposerDom();
+      return {
+        pasted: false,
+        reason: 'paste_unverified',
+        toast: `✅ 提示词已复制到剪贴板${summary}${warn}，请点输入框按 ⌘V + Enter 发送`,
+        kind: 'success',
+        duration: 5500,
+      };
+    }
+
+    if (osRes && osRes.reason === 'accessibility_denied') {
+      return {
+        pasted: false,
+        reason: 'accessibility_denied',
+        toast: `✅ 提示词已复制并聚焦输入框${summary}${warn}，请按 ⌘V + Enter（在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Antigravity 后可自动粘贴）`,
+        kind: 'warn',
+        duration: 7500,
+      };
+    }
+
+    if (osRes && osRes.reason === 'not_frontmost') {
+      return {
+        pasted: false,
+        reason: 'not_frontmost',
+        toast: `✅ 提示词已复制到剪贴板${summary}${warn}（当前前台非目标窗口），切回后按 ⌘V + Enter`,
+        kind: 'info',
+        duration: 5500,
+      };
+    }
+
+    if (osRes && osRes.reason === 'out_of_bounds') {
+      return {
+        pasted: false,
+        reason: 'out_of_bounds',
+        toast: `✅ 提示词已复制到剪贴板${summary}${warn}（输入框位置超出当前窗口边界），请点击输入框按 ⌘V + Enter`,
+        kind: 'info',
+        duration: 5500,
+      };
+    }
+
+    return {
+      pasted: false,
+      reason: (osRes && osRes.reason) || 'fallback',
+      toast: fallbackMessage || `✅ 提示词已复制并聚焦输入框${summary}${warn}，请按 ⌘V + Enter 发送`,
+      kind: 'success',
+      duration: 5500,
+    };
   }
 
   function probeGeminiGenerationDom() {
@@ -2403,17 +2546,19 @@
         sentBundleKeys: [],
         geminiTool: '',
         interruptActiveGeneration,
+        viewportOrigin: getViewportOriginSnapshot(),
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
       if (res && res.filledOnly) {
-        const domFilled = fillGeminiComposerDom(res.promptText || retryText);
-        if (domFilled) {
-          showToast('✅ 已填入上一句至 Gemini 输入框，请按 Enter 发送', 'success', 4500);
-        } else {
-          focusGeminiComposerDom();
-          showToast(res.message || '✅ 上一句已复制到剪贴板，请在输入框按 ⌘V + Enter 发送', 'success', 5000);
-        }
+        const pasteOutcome = await pasteIntoGeminiComposerViaOs({
+          expectedText: res.promptText || retryText,
+          summary: '',
+          warn: '',
+          fallbackMessage: res.message,
+          textInsertMethod: res.textInsertMethod,
+        });
+        showToast(pasteOutcome.toast, pasteOutcome.kind, pasteOutcome.duration);
       } else {
         startGenerationWatchdog(res && res.responseBaselineCount);
         showToast(
@@ -2441,6 +2586,11 @@
   }
 
   // --- Wire Events ---
+  shell.addEventListener('pointerdown', captureViewportOrigin, { capture: true, passive: true });
+  shell.addEventListener('mousedown', captureViewportOrigin, { capture: true, passive: true });
+  shell.addEventListener('click', captureViewportOrigin, { capture: true, passive: true });
+  window.addEventListener('mousemove', captureViewportOrigin, { capture: true, passive: true });
+
   toastClose.addEventListener('click', () => {
     toastEl.hidden = true;
   });

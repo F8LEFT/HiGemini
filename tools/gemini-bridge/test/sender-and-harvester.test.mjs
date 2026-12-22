@@ -2826,3 +2826,338 @@ test('bridge.config.json defaults autoSubmit to false and sendToGemini copies pr
     fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
 });
+
+test('sendToGemini in fill-only osPaste mode uploads images and files via single-batch OS Cmd+V with ZERO CDP clicks and zero-click fallbacks', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-os-paste-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-os-paste-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const prevDebugEnv = process.env.HI_GEMINI_NETWORK_DEBUG;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  delete process.env.HI_GEMINI_NETWORK_DEBUG;
+
+  try {
+    const notesPath = path.join(tmpWs, 'notes.md');
+    fs.writeFileSync(notesPath, '# 测试文档\n', 'utf8');
+    const pngBase64 = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]).toString('base64');
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        autoSubmit: false,
+        osPaste: true,
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 3000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 10,
+        minNetworkObserveMs: 40,
+        osPasteFocusSettleMs: 0,
+        osPasteFileDetectMs: 160,
+        osPasteImageDetectMs: 160,
+        osPastePollMs: 20,
+        enableNetworkDebugLog: false,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const createMockPage = ({ onHiddenInput } = {}) => {
+      const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+      const emit = (type, payload) => {
+        for (const fn of [...handlers[type]]) fn(payload);
+      };
+      const state = {
+        previewCount: 0,
+        allClicks: [],
+        fileChooserCalled: false,
+        hiddenInputCalls: [],
+        emitProcessFile(count) {
+          state.previewCount += count;
+          const req = {
+            url: () => 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/ProcessFile',
+            method: () => 'POST',
+          };
+          emit('request', req);
+          setTimeout(() => {
+            emit('response', { request: () => req, status: () => 200 });
+            emit('requestfinished', req);
+          }, 20);
+        },
+      };
+
+      const makeLocator = (sel) => ({
+        first() { return this; },
+        async count() {
+          if (sel.includes("input[type='file']")) return 1;
+          if (sel.includes('contenteditable')) return 1;
+          if (sel === "button[aria-label*='Upload & tools']") return 1;
+          return 0;
+        },
+        async isVisible() {
+          if (sel.includes('contenteditable') || sel === "button[aria-label*='Upload & tools']") return true;
+          return false;
+        },
+        async click() {
+          state.allClicks.push(sel);
+        },
+        async setInputFiles(files) {
+          state.hiddenInputCalls.push({ sel, files });
+          if (onHiddenInput) onHiddenInput(state, files);
+        },
+        async evaluate(fn) {
+          return fn({ focus: () => {} });
+        },
+      });
+
+      const page = {
+        url: () => 'https://gemini.google.com/app/chatOsPaste',
+        isClosed: () => false,
+        on(type, fn) { handlers[type].add(fn); },
+        off(type, fn) { handlers[type].delete(fn); },
+        async waitForEvent() {
+          state.fileChooserCalled = true;
+          throw new Error('filechooser must not be invoked');
+        },
+        locator: (sel) => makeLocator(sel),
+        evaluate: async () => ({ previewCount: state.previewCount, loadingCount: 0, errorCount: 0, scoped: true }),
+      };
+
+      return { page, state };
+    };
+
+    // Case A: Screenshot + .md doc -> SINGLE batch writeClipboardFilePaths + OS Cmd+V, ZERO CDP clicks
+    {
+      const { page, state } = createMockPage();
+      const callOrder = [];
+      const filePathPasteBatches = [];
+      let pendingBatchLen = 0;
+      let clipboardText = '';
+
+      const res = await sendToGemini(
+        page,
+        {
+          intentModeId: 'none',
+          userInput: '图中和文档里有什么',
+          turns: 0,
+          attachments: [{ name: 'shot.png', mimeType: 'image/png', isImage: true, base64: pngBase64 }],
+          workspaceAttachmentPaths: ['notes.md'],
+        },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          syncGlobal: true,
+          sddManifest: null,
+          platform: 'darwin',
+          writeClipboardFilePaths: async (paths) => {
+            callOrder.push('writeClipboardFilePaths');
+            filePathPasteBatches.push(paths);
+            pendingBatchLen = paths.length;
+            return true;
+          },
+          writeClipboardImageFile: async () => {
+            callOrder.push('writeClipboardImageFile');
+            return true;
+          },
+          triggerOsPasteShortcut: async () => {
+            callOrder.push('triggerOsPasteShortcut');
+            state.emitProcessFile(pendingBatchLen);
+            return { ok: true, reason: 'pasted', frontmostApp: 'Antigravity', method: 'os_key_code_cmd_v', needsAccessibilityPermission: false };
+          },
+          writeClipboardText: async (text) => {
+            callOrder.push('writeClipboardText');
+            clipboardText = text;
+            return true;
+          },
+        }
+      );
+
+      assert.equal(res.ok, true);
+      assert.equal(res.attachmentCount, 2);
+      assert.equal(res.uploadChannel, 'os_paste_files');
+      assert.equal(res.textInsertMethod, 'clipboard_only');
+      assert.equal(filePathPasteBatches.length, 1);
+      assert.equal(filePathPasteBatches[0].length, 2);
+      assert.equal(state.allClicks.length, 0);
+      assert.equal(state.fileChooserCalled, false);
+      assert.equal(clipboardText, '图中和文档里有什么');
+      assert.deepEqual(callOrder, ['writeClipboardFilePaths', 'triggerOsPasteShortcut', 'writeClipboardText']);
+    }
+
+    // Case B: Screenshot when file-URL batch yields no upload activity -> falls back to NSPasteboardTypePNG OS Cmd+V
+    {
+      const { page, state } = createMockPage();
+      const imageClipboardCalls = [];
+      let lastClipKind = '';
+
+      const res = await sendToGemini(
+        page,
+        {
+          intentModeId: 'none',
+          userInput: '图中都有什么食物',
+          turns: 0,
+          attachments: [{ name: 'shot.png', mimeType: 'image/png', isImage: true, base64: pngBase64 }],
+        },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          syncGlobal: true,
+          sddManifest: null,
+          platform: 'darwin',
+          writeClipboardFilePaths: async () => {
+            lastClipKind = 'files';
+            return true;
+          },
+          writeClipboardImageFile: async (p) => {
+            lastClipKind = 'image';
+            imageClipboardCalls.push(p);
+            return true;
+          },
+          triggerOsPasteShortcut: async () => {
+            if (lastClipKind === 'image') state.emitProcessFile(1);
+            return { ok: true, reason: 'pasted', frontmostApp: 'Antigravity', method: 'os_key_code_cmd_v', needsAccessibilityPermission: false };
+          },
+          writeClipboardText: async () => true,
+        }
+      );
+
+      assert.equal(res.ok, true);
+      assert.equal(res.uploadChannel, 'os_paste_image');
+      assert.equal(imageClipboardCalls.length, 1);
+      assert.equal(state.allClicks.length, 0);
+      assert.equal(state.fileChooserCalled, false);
+    }
+
+    // Case C: Accessibility denied on OS paste -> falls back directly to zero-click hidden <input type="file">
+    {
+      const { page, state } = createMockPage({
+        onHiddenInput: (st, files) => st.emitProcessFile(files.length),
+      });
+      let imageFallbackCalled = false;
+
+      const res = await sendToGemini(
+        page,
+        {
+          intentModeId: 'none',
+          userInput: '无权限降级测试',
+          turns: 0,
+          attachments: [{ name: 'shot.png', mimeType: 'image/png', isImage: true, base64: pngBase64 }],
+        },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          syncGlobal: true,
+          sddManifest: null,
+          platform: 'darwin',
+          writeClipboardFilePaths: async () => true,
+          writeClipboardImageFile: async () => {
+            imageFallbackCalled = true;
+            return true;
+          },
+          triggerOsPasteShortcut: async () => ({
+            ok: false,
+            reason: 'accessibility_denied',
+            frontmostApp: '',
+            needsAccessibilityPermission: true,
+          }),
+          writeClipboardText: async () => true,
+        }
+      );
+
+      assert.equal(res.ok, true);
+      assert.equal(res.uploadChannel, 'input_files');
+      assert.equal(imageFallbackCalled, false, 'Must skip PNG retry when OS paste is blocked by accessibility permission');
+      assert.equal(state.hiddenInputCalls.length, 1);
+      assert.equal(state.allClicks.length, 0);
+      assert.equal(state.fileChooserCalled, false);
+    }
+
+    // Case D: With viewportOrigin -> real OS click runs BEFORE OS Cmd+V at exact Quartz coords and persists osPasteDiagnostics
+    {
+      const { page, state } = createMockPage();
+      const origLocator = page.locator;
+      page.locator = (sel) => {
+        const loc = origLocator(sel);
+        if (sel.includes('contenteditable')) {
+          return {
+            ...loc,
+            first() { return this; },
+            async evaluate(fn) {
+              return fn({
+                focus: () => {},
+                getBoundingClientRect: () => ({ left: 84, top: 718, width: 426, height: 24 }),
+              });
+            },
+          };
+        }
+        return loc;
+      };
+
+      const callOrder = [];
+      const clickCoords = [];
+      const res = await sendToGemini(
+        page,
+        {
+          intentModeId: 'none',
+          userInput: '真实鼠标点击聚焦测试',
+          turns: 0,
+          viewportOrigin: { x: 820, y: 70 },
+          attachments: [{ name: 'shot.png', mimeType: 'image/png', isImage: true, base64: pngBase64 }],
+        },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          syncGlobal: true,
+          sddManifest: null,
+          platform: 'darwin',
+          writeClipboardFilePaths: async () => true,
+          writeClipboardImageFile: async () => true,
+          triggerOsClickAt: async (opts) => {
+            callOrder.push('triggerOsClickAt');
+            clickCoords.push({ x: opts.x, y: opts.y });
+            return { ok: true, reason: 'clicked', frontmostApp: 'Antigravity', method: 'os_cgevent_click', needsAccessibilityPermission: false };
+          },
+          triggerOsPasteShortcut: async () => {
+            callOrder.push('triggerOsPasteShortcut');
+            state.emitProcessFile(1);
+            return { ok: true, reason: 'pasted', frontmostApp: 'Antigravity', method: 'os_key_code_cmd_v', clicked: false, needsAccessibilityPermission: false };
+          },
+          writeClipboardText: async () => true,
+        }
+      );
+
+      assert.equal(res.ok, true);
+      assert.equal(res.uploadChannel, 'os_paste_files');
+      assert.equal(state.allClicks.length, 0);
+      assert.deepEqual(callOrder, ['triggerOsClickAt', 'triggerOsPasteShortcut']);
+      assert.deepEqual(clickCoords, [{ x: 1053, y: 800 }]);
+      const { lastSendDebugPath } = getGlobalBridgePaths();
+      const debugSnap = JSON.parse(fs.readFileSync(lastSendDebugPath, 'utf8'));
+      assert.equal(debugSnap.osPasteDiagnostics?.hasViewportOrigin, true);
+      assert.equal(debugSnap.osPasteDiagnostics?.pass1Click?.ok, true);
+      assert.equal(debugSnap.osPasteDiagnostics?.pass1Started, true);
+    }
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    if (prevDebugEnv === undefined) delete process.env.HI_GEMINI_NETWORK_DEBUG;
+    else process.env.HI_GEMINI_NETWORK_DEBUG = prevDebugEnv;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});

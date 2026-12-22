@@ -16,7 +16,7 @@ import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } f
 import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
 import { loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
-import { writeClipboardText } from './clipboard-helper.mjs';
+import { triggerOsClickAt, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile, writeClipboardText } from './clipboard-helper.mjs';
 
 export function extractGeminiChatId(url) {
   return extractChatIdFromUrl(url);
@@ -1315,6 +1315,218 @@ async function setFilesViaHiddenInput(page, filePaths, inputSelectors) {
   return false;
 }
 
+async function focusInputViaPureDom(inputLocator) {
+  if (!inputLocator || typeof inputLocator.evaluate !== 'function') return false;
+  return inputLocator.evaluate((el) => {
+    if (el && typeof el.focus === 'function') {
+      el.focus();
+      return true;
+    }
+    return false;
+  }).catch(() => false);
+}
+
+async function resolveComposerClickPoint(inputLocator, viewportOrigin) {
+  if (
+    !viewportOrigin
+    || !Number.isFinite(Number(viewportOrigin.x))
+    || !Number.isFinite(Number(viewportOrigin.y))
+    || !inputLocator
+    || typeof inputLocator.evaluate !== 'function'
+  ) {
+    return null;
+  }
+  const rect = await inputLocator.evaluate((el) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const r = el.getBoundingClientRect();
+    return { left: r.left, top: r.top, width: r.width, height: r.height };
+  }).catch(() => null);
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 4 || rect.height <= 4) {
+    return null;
+  }
+  const localX = rect.left + Math.min(Math.max(24, rect.width * 0.35), Math.max(24, rect.width - 24));
+  const localY = rect.top + Math.min(Math.max(10, rect.height * 0.5), Math.max(10, rect.height - 8));
+  return {
+    x: Math.round(Number(viewportOrigin.x) + localX),
+    y: Math.round(Number(viewportOrigin.y) + localY),
+  };
+}
+
+async function waitForUploadActivityStart(page, selectors, networkMonitor, baseline, timeoutMs = 1500, pollMs = 80) {
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  const interval = Math.max(10, pollMs);
+  while (Date.now() < deadline) {
+    const status = await countAttachments(page, selectors).catch(() => null);
+    const netTotal = Number(networkMonitor?.getUploadState?.()?.totalCount || 0);
+    if (
+      (status && Number(status.previewCount || 0) > baseline.previewCount)
+      || (status && Number(status.loadingCount || 0) > 0)
+      || netTotal > baseline.netTotal
+    ) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, interval));
+  }
+  return false;
+}
+
+async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
+  const {
+    allFilePaths = [],
+    pureImagePaths = [],
+    nonImageEntries = [],
+    selectors,
+    networkMonitor = null,
+    allowedApps = ['Antigravity'],
+    viewportOrigin = null,
+    writeClipboardFilePathsFn = writeClipboardFilePaths,
+    writeClipboardImageFileFn = writeClipboardImageFile,
+    triggerOsClickAtFn = triggerOsClickAt,
+    triggerOsPasteShortcutFn = triggerOsPasteShortcut,
+    focusSettleMs = 80,
+    fileDetectTimeoutMs = 1500,
+    imageDetectTimeoutMs = 2000,
+    pollMs = 80,
+  } = params;
+
+  const hasViewportOrigin = Boolean(
+    viewportOrigin && Number.isFinite(Number(viewportOrigin.x)) && Number.isFinite(Number(viewportOrigin.y))
+  );
+  const diagnostics = {
+    hasViewportOrigin,
+    pass1Click: null,
+    pass1Copied: false,
+    pass1Paste: null,
+    pass1Started: false,
+    pass2ImagesAttempted: 0,
+    pass2ImagesPasted: 0,
+  };
+
+  const snapshotBaseline = async () => {
+    const dom = await countAttachments(page, selectors).catch(() => ({ previewCount: 0 }));
+    const netTotal = Number(networkMonitor?.getUploadState?.()?.totalCount || 0);
+    return { previewCount: Number(dom?.previewCount || 0), netTotal };
+  };
+
+  const focusForOsPaste = async () => {
+    const clickPoint = await resolveComposerClickPoint(inputLocator, viewportOrigin);
+    if (clickPoint) {
+      const clickRes = await Promise.resolve(
+        triggerOsClickAtFn({ x: clickPoint.x, y: clickPoint.y, allowedApps })
+      ).catch((err) => ({ ok: false, reason: 'click_error', error: err?.message || String(err) }));
+      return { usedOsClick: true, clickRes };
+    }
+    await focusInputViaPureDom(inputLocator);
+    return { usedOsClick: false, clickRes: null };
+  };
+
+  // Pass 1: Unified single-batch file-URL OS Cmd+V for ALL attachments (images + files)
+  if (allFilePaths.length > 0) {
+    const baseline = await snapshotBaseline();
+    const copiedBatch = await Promise.resolve(writeClipboardFilePathsFn(allFilePaths)).catch(() => false);
+    diagnostics.pass1Copied = Boolean(copiedBatch);
+    if (copiedBatch) {
+      const focusState = await focusForOsPaste();
+      if (focusState.usedOsClick) {
+        diagnostics.pass1Click = {
+          ok: Boolean(focusState.clickRes?.ok),
+          reason: focusState.clickRes?.reason || '',
+        };
+        if (
+          !focusState.clickRes?.ok
+          && (focusState.clickRes?.reason === 'accessibility_denied' || focusState.clickRes?.reason === 'not_frontmost')
+        ) {
+          return {
+            channel: '',
+            pastedCount: 0,
+            remainingImages: [...pureImagePaths],
+            remainingNonImages: [...nonImageEntries],
+            blocked: true,
+            diagnostics,
+          };
+        }
+        if (!focusState.clickRes?.ok) {
+          await focusInputViaPureDom(inputLocator);
+        }
+      }
+      if (focusSettleMs > 0) await new Promise((r) => setTimeout(r, focusSettleMs));
+      const pasteRes = await Promise.resolve(triggerOsPasteShortcutFn({ allowedApps })).catch(() => ({ ok: false }));
+      diagnostics.pass1Paste = {
+        ok: Boolean(pasteRes?.ok),
+        reason: pasteRes?.reason || '',
+      };
+      if (!pasteRes?.ok) {
+        return {
+          channel: '',
+          pastedCount: 0,
+          remainingImages: [...pureImagePaths],
+          remainingNonImages: [...nonImageEntries],
+          blocked: true,
+          diagnostics,
+        };
+      }
+      const started = await waitForUploadActivityStart(page, selectors, networkMonitor, baseline, fileDetectTimeoutMs, pollMs);
+      diagnostics.pass1Started = started;
+      if (started) {
+        return {
+          channel: 'os_paste_files',
+          pastedCount: allFilePaths.length,
+          remainingImages: [],
+          remainingNonImages: [],
+          blocked: false,
+          diagnostics,
+        };
+      }
+    }
+  }
+
+  // Pass 2: Image-only NSPasteboardTypePNG OS Cmd+V fallback if Pass 1 wasn't blocked
+  let pastedImages = 0;
+  const remainingImages = [];
+  if (pureImagePaths.length > 0) {
+    for (let i = 0; i < pureImagePaths.length; i += 1) {
+      diagnostics.pass2ImagesAttempted += 1;
+      const imgPath = pureImagePaths[i];
+      const baseline = await snapshotBaseline();
+      const copiedImg = await Promise.resolve(writeClipboardImageFileFn(imgPath)).catch(() => false);
+      if (!copiedImg) {
+        remainingImages.push(...pureImagePaths.slice(i));
+        break;
+      }
+      const focusState = await focusForOsPaste();
+      if (focusState.usedOsClick && !focusState.clickRes?.ok) {
+        if (focusState.clickRes?.reason === 'accessibility_denied' || focusState.clickRes?.reason === 'not_frontmost') {
+          remainingImages.push(...pureImagePaths.slice(i));
+          break;
+        }
+        await focusInputViaPureDom(inputLocator);
+      }
+      if (focusSettleMs > 0) await new Promise((r) => setTimeout(r, focusSettleMs));
+      const pasteRes = await Promise.resolve(triggerOsPasteShortcutFn({ allowedApps })).catch(() => ({ ok: false }));
+      if (!pasteRes?.ok) {
+        remainingImages.push(...pureImagePaths.slice(i));
+        break;
+      }
+      const started = await waitForUploadActivityStart(page, selectors, networkMonitor, baseline, imageDetectTimeoutMs, pollMs);
+      if (!started) {
+        remainingImages.push(...pureImagePaths.slice(i));
+        break;
+      }
+      pastedImages += 1;
+      diagnostics.pass2ImagesPasted = pastedImages;
+    }
+  }
+
+  return {
+    channel: pastedImages > 0 ? 'os_paste_image' : '',
+    pastedCount: pastedImages,
+    remainingImages,
+    remainingNonImages: [...nonImageEntries],
+    blocked: false,
+    diagnostics,
+  };
+}
+
 const DEFAULT_WORKSPACE_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
 const MEDIA_UPLOAD_EXTS = new Set([
   '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp',
@@ -1382,6 +1594,19 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
     partialGraceMs = 3000,
     pollIntervalMs = 150,
     fallbackInterChannelDelayMs = 200,
+    preferZeroClickUpload = false,
+    osPasteEnabled = false,
+    platform = process.platform,
+    allowedOsPasteApps = ['Antigravity'],
+    viewportOrigin = null,
+    writeClipboardFilePathsFn = writeClipboardFilePaths,
+    writeClipboardImageFileFn = writeClipboardImageFile,
+    triggerOsClickAtFn = triggerOsClickAt,
+    triggerOsPasteShortcutFn = triggerOsPasteShortcut,
+    osPasteFocusSettleMs = 80,
+    osPasteFileDetectMs = 1500,
+    osPasteImageDetectMs = 2000,
+    osPastePollMs = 80,
   } = options;
 
   const extraFileObjects = Array.isArray(extraDocFiles)
@@ -1405,11 +1630,15 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
   const docPaths = [];
   const mediaPaths = [];
   const allFilePaths = [];
+  const pureImagePaths = [];
+  const nonImageEntries = [];
 
   for (const f of extraFileObjects) {
     allFilePaths.push(f.filePath);
     if (f.isMedia) mediaPaths.push(f.filePath);
     else docPaths.push(f.filePath);
+    if (f.isImage) pureImagePaths.push(f.filePath);
+    else nonImageEntries.push({ filePath: f.filePath, isMedia: Boolean(f.isMedia) });
   }
 
   attachments.forEach((item, idx) => {
@@ -1417,10 +1646,13 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
     const tmpPath = path.join(tmpDir, `upload-${now}-${idx}-${sanitizeFilename(item.name, `file-${idx}`)}`);
     fs.writeFileSync(tmpPath, Buffer.from(item.base64, 'base64'));
     const mime = String(item.mimeType || '');
-    const isMedia = Boolean(item.isImage || item.isVideo || mime.startsWith('image/') || mime.startsWith('video/'));
+    const isImage = item.isImage !== undefined ? Boolean(item.isImage) : mime.startsWith('image/');
+    const isMedia = Boolean(isImage || item.isVideo || mime.startsWith('video/'));
     allFilePaths.push(tmpPath);
     if (isMedia) mediaPaths.push(tmpPath);
     else docPaths.push(tmpPath);
+    if (isImage) pureImagePaths.push(tmpPath);
+    else nonImageEntries.push({ filePath: tmpPath, isMedia });
   });
 
   if (allFilePaths.length === 0) {
@@ -1430,41 +1662,124 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
   const before = await countAttachments(page, selectors);
   networkMonitor?.markPhase('uploadTriggeredAt');
 
-  // Primary: native trusted click "+" -> Upload files / Files + single-batch filechooser.setFiles
   let channel = '';
-  const chooserRes = await uploadViaNativeFileChooser(page, allFilePaths, selectors);
-  if (chooserRes.ok) {
-    channel = 'filechooser';
-  } else {
-    // Fallback 1: hidden <input type="file"> (with inter-channel pause when both docs and media exist)
-    let fallbackOk = true;
-    if (docPaths.length > 0) {
-      const okDocs = await setFilesViaHiddenInput(page, docPaths, selectors.gemini?.fileInputDocs || []);
-      if (!okDocs) {
-        throw new Error('未能定位 Gemini 文档上传通道（请核对 config/selectors.json 中的 fileInputDocs）');
+  let osPasteDiagnostics = null;
+  if (preferZeroClickUpload) {
+    // Fill-only mode: eliminate synthetic Playwright CDP mouse clicks to avoid tripping BotGuard
+    let usedOsChannel = '';
+    let usedInputFiles = false;
+    let usedFileChooser = false;
+    let remImages = [...pureImagePaths];
+    let remNonImages = [...nonImageEntries];
+
+    if (osPasteEnabled && platform === 'darwin') {
+      const osRes = await uploadViaOsClipboardPaste(page, inputLocator, {
+        allFilePaths,
+        pureImagePaths,
+        nonImageEntries,
+        selectors,
+        networkMonitor,
+        allowedApps: allowedOsPasteApps,
+        viewportOrigin,
+        writeClipboardFilePathsFn,
+        writeClipboardImageFileFn,
+        triggerOsClickAtFn,
+        triggerOsPasteShortcutFn,
+        focusSettleMs: osPasteFocusSettleMs,
+        fileDetectTimeoutMs: osPasteFileDetectMs,
+        imageDetectTimeoutMs: osPasteImageDetectMs,
+        pollMs: osPastePollMs,
+      });
+      usedOsChannel = osRes.channel || '';
+      osPasteDiagnostics = osRes.diagnostics || null;
+      remImages = osRes.remainingImages;
+      remNonImages = osRes.remainingNonImages;
+    }
+
+    let remDocs = remNonImages.filter((e) => !e.isMedia).map((e) => e.filePath);
+    let remMedia = [...remImages, ...remNonImages.filter((e) => e.isMedia).map((e) => e.filePath)];
+
+    if (remDocs.length > 0) {
+      const okDocs = await setFilesViaHiddenInput(page, remDocs, selectors.gemini?.fileInputDocs || []);
+      if (okDocs) {
+        remDocs = [];
+        usedInputFiles = true;
       }
     }
-    if (docPaths.length > 0 && mediaPaths.length > 0 && fallbackInterChannelDelayMs > 0) {
+    if (usedInputFiles && remMedia.length > 0 && fallbackInterChannelDelayMs > 0) {
       await new Promise((r) => setTimeout(r, fallbackInterChannelDelayMs));
     }
-    if (mediaPaths.length > 0) {
-      const okMedia = await setFilesViaHiddenInput(page, mediaPaths, selectors.gemini?.fileInputMedia || []);
-      if (!okMedia) {
-        if (allArePureImages) {
-          fallbackOk = false;
-        } else {
-          throw new Error('未能定位 Gemini 图片/视频上传通道（请核对 config/selectors.json 中的 fileInputMedia）');
-        }
+    if (remMedia.length > 0) {
+      const okMedia = await setFilesViaHiddenInput(page, remMedia, selectors.gemini?.fileInputMedia || []);
+      if (okMedia) {
+        remMedia = [];
+        usedInputFiles = true;
       }
     }
 
-    if (fallbackOk) {
+    const leftover = [...remDocs, ...remMedia];
+    if (leftover.length > 0) {
+      const chooserRes = await uploadViaNativeFileChooser(page, leftover, selectors);
+      if (chooserRes.ok) {
+        usedFileChooser = true;
+      } else if (allArePureImages && leftover.length === allFilePaths.length) {
+        const res = await pasteImagesIntoInput(page, inputLocator, attachments, selectors, timeoutMs);
+        networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: 'paste' });
+        return { count: attachments.length, settled: res.settled, channel: 'paste' };
+      } else if (remDocs.length > 0) {
+        throw new Error('未能定位 Gemini 文档上传通道（请核对 config/selectors.json 中的 fileInputDocs）');
+      } else {
+        throw new Error('未能定位 Gemini 图片/视频上传通道（请核对 config/selectors.json 中的 fileInputMedia）');
+      }
+    }
+
+    if (usedOsChannel && usedInputFiles) {
+      channel = 'os_paste_and_input_files';
+    } else if (usedOsChannel && usedFileChooser) {
+      channel = 'os_paste_and_filechooser';
+    } else if (usedOsChannel) {
+      channel = usedOsChannel;
+    } else if (usedInputFiles) {
       channel = 'input_files';
     } else {
-      // Fallback 2: synthetic paste strictly for pure images when neither filechooser nor file input worked
-      const res = await pasteImagesIntoInput(page, inputLocator, attachments, selectors, timeoutMs);
-      networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: 'paste' });
-      return { count: attachments.length, settled: res.settled, channel: 'paste' };
+      channel = 'filechooser';
+    }
+  } else {
+    // Primary: native trusted click "+" -> Upload files / Files + single-batch filechooser.setFiles
+    const chooserRes = await uploadViaNativeFileChooser(page, allFilePaths, selectors);
+    if (chooserRes.ok) {
+      channel = 'filechooser';
+    } else {
+      // Fallback 1: hidden <input type="file"> (with inter-channel pause when both docs and media exist)
+      let fallbackOk = true;
+      if (docPaths.length > 0) {
+        const okDocs = await setFilesViaHiddenInput(page, docPaths, selectors.gemini?.fileInputDocs || []);
+        if (!okDocs) {
+          throw new Error('未能定位 Gemini 文档上传通道（请核对 config/selectors.json 中的 fileInputDocs）');
+        }
+      }
+      if (docPaths.length > 0 && mediaPaths.length > 0 && fallbackInterChannelDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, fallbackInterChannelDelayMs));
+      }
+      if (mediaPaths.length > 0) {
+        const okMedia = await setFilesViaHiddenInput(page, mediaPaths, selectors.gemini?.fileInputMedia || []);
+        if (!okMedia) {
+          if (allArePureImages) {
+            fallbackOk = false;
+          } else {
+            throw new Error('未能定位 Gemini 图片/视频上传通道（请核对 config/selectors.json 中的 fileInputMedia）');
+          }
+        }
+      }
+
+      if (fallbackOk) {
+        channel = 'input_files';
+      } else {
+        // Fallback 2: synthetic paste strictly for pure images when neither filechooser nor file input worked
+        const res = await pasteImagesIntoInput(page, inputLocator, attachments, selectors, timeoutMs);
+        networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: 'paste' });
+        return { count: attachments.length, settled: res.settled, channel: 'paste' };
+      }
     }
   }
 
@@ -1477,7 +1792,7 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
     pollIntervalMs,
   });
   networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: channel });
-  return { count: allFilePaths.length, settled: settleRes.settled, channel };
+  return { count: allFilePaths.length, settled: settleRes.settled, channel, osPasteDiagnostics };
 }
 
 async function isToolControlActive(locator) {
@@ -1928,6 +2243,40 @@ export async function sendToGemini(page, payload, deps) {
   const clipboardWriter = typeof deps.writeClipboardText === 'function'
     ? deps.writeClipboardText
     : writeClipboardText;
+  const clipboardFilePathsWriter = typeof deps.writeClipboardFilePaths === 'function'
+    ? deps.writeClipboardFilePaths
+    : writeClipboardFilePaths;
+  const clipboardImageFileWriter = typeof deps.writeClipboardImageFile === 'function'
+    ? deps.writeClipboardImageFile
+    : writeClipboardImageFile;
+  const osPasteShortcutRunner = typeof deps.triggerOsPasteShortcut === 'function'
+    ? deps.triggerOsPasteShortcut
+    : triggerOsPasteShortcut;
+  const osClickRunner = typeof deps.triggerOsClickAt === 'function'
+    ? deps.triggerOsClickAt
+    : triggerOsClickAt;
+  const viewportOrigin = payload?.viewportOrigin && Number.isFinite(Number(payload.viewportOrigin.x)) && Number.isFinite(Number(payload.viewportOrigin.y))
+    ? { x: Number(payload.viewportOrigin.x), y: Number(payload.viewportOrigin.y) }
+    : null;
+  const osPasteEnabled = Boolean(!autoSubmit && config.sender?.osPaste === true);
+  const platform = deps.platform || process.platform;
+  const allowedOsPasteApps = Array.isArray(deps.allowedOsPasteApps) && deps.allowedOsPasteApps.length > 0
+    ? deps.allowedOsPasteApps
+    : (Array.isArray(config.tiling?.antigravityProcessNames) && config.tiling.antigravityProcessNames.length > 0
+        ? config.tiling.antigravityProcessNames
+        : ['Antigravity']);
+  const osPasteFocusSettleMs = Number.isFinite(config.sender?.osPasteFocusSettleMs)
+    ? Math.max(0, config.sender.osPasteFocusSettleMs)
+    : 80;
+  const osPasteFileDetectMs = Number.isFinite(config.sender?.osPasteFileDetectMs)
+    ? Math.max(0, config.sender.osPasteFileDetectMs)
+    : 1500;
+  const osPasteImageDetectMs = Number.isFinite(config.sender?.osPasteImageDetectMs)
+    ? Math.max(0, config.sender.osPasteImageDetectMs)
+    : 2000;
+  const osPastePollMs = Number.isFinite(config.sender?.osPastePollMs)
+    ? Math.max(10, config.sender.osPastePollMs)
+    : 80;
   const shouldInterruptActiveGeneration = Boolean(payload?.interruptActiveGeneration);
 
   const attachments = Array.isArray(payload?.attachments) && payload.attachments.length > 0
@@ -2154,6 +2503,19 @@ export async function sendToGemini(page, payload, deps) {
         settleBufferMs: uploadSettleBufferMs,
         minNetworkObserveMs,
         fallbackInterChannelDelayMs,
+        preferZeroClickUpload: !autoSubmit,
+        osPasteEnabled,
+        platform,
+        allowedOsPasteApps,
+        viewportOrigin,
+        writeClipboardFilePathsFn: clipboardFilePathsWriter,
+        writeClipboardImageFileFn: clipboardImageFileWriter,
+        triggerOsClickAtFn: osClickRunner,
+        triggerOsPasteShortcutFn: osPasteShortcutRunner,
+        osPasteFocusSettleMs,
+        osPasteFileDetectMs,
+        osPasteImageDetectMs,
+        osPastePollMs,
       }
     );
 
@@ -2277,6 +2639,7 @@ export async function sendToGemini(page, payload, deps) {
       textInsertMethod,
       uploadChannel: uploadResult.channel,
       uploadSettled: uploadResult.settled,
+      ...(uploadResult.osPasteDiagnostics ? { osPasteDiagnostics: uploadResult.osPasteDiagnostics } : {}),
       pendingUploadsAtSendClick,
       networkDebugEnabled: enableNetworkDebugLog,
       ...(enableNetworkDebugLog ? { networkDiagPath: lastSendNetworkPath } : {}),

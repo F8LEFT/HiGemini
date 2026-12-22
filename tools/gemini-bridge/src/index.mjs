@@ -33,7 +33,7 @@ import {
   resolveModeAndConnect,
 } from './mode-resolver.mjs';
 import { tileWindows } from './window-tiler.mjs';
-import { readClipboardSnapshot } from './clipboard-helper.mjs';
+import { readClipboardSnapshot, triggerOsPasteShortcut } from './clipboard-helper.mjs';
 import { formatTurnsForPrompt, listRecentTurnCandidates, readRecentTurns } from './transcript-parser.mjs';
 import { ensureHudOnPage, isHudMounted, loadHudBundle, pushProgress, pushStateUpdate } from './hud-injector.mjs';
 import { sendToGemini } from './gemini-sender.mjs';
@@ -454,6 +454,14 @@ export async function startBridge(options = {}) {
 
   const pageOpGuard = createPageOperationGuard();
 
+  const resolveAllowedOsPasteApps = () => (
+    runtime.mode === 'A'
+      ? (Array.isArray(config.tiling?.antigravityProcessNames) && config.tiling.antigravityProcessNames.length > 0
+          ? config.tiling.antigravityProcessNames
+          : ['Antigravity'])
+      : ['Google Chrome', 'Chromium', 'Microsoft Edge', 'Brave Browser', 'Arc']
+  );
+
   const handlers = {
     getState: async ({ page, data }) => getInitialState(page, data?.pageUrl || ''),
 
@@ -553,6 +561,21 @@ export async function startBridge(options = {}) {
 
     forceReadClipboardImage: async () => {
       return readClipboardSnapshot();
+    },
+
+    triggerOsPaste: async ({ data } = {}) => {
+      if (config.sender?.osPaste === false) {
+        return { ok: false, reason: 'disabled', frontmostApp: '', needsAccessibilityPermission: false };
+      }
+      const rawPoint = data?.clickPoint;
+      const clickPoint = rawPoint && Number.isFinite(Number(rawPoint.x)) && Number.isFinite(Number(rawPoint.y))
+        ? { x: Number(rawPoint.x), y: Number(rawPoint.y) }
+        : null;
+      return triggerOsPasteShortcut({
+        allowedApps: resolveAllowedOsPasteApps(),
+        clickPoint,
+        selectAllBeforePaste: Boolean(data?.selectAllBeforePaste),
+      });
     },
 
     getSddStatus: async ({ page, data }) => {
@@ -670,6 +693,7 @@ export async function startBridge(options = {}) {
           promptsConfig,
           activeSession: resolved,
           syncGlobal: true,
+          allowedOsPasteApps: resolveAllowedOsPasteApps(),
           onStateChanged: () => {
             broadcastState().catch(() => {});
           },

@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot } from '../src/clipboard-helper.mjs';
+import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot, triggerOsClickAt, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile } from '../src/clipboard-helper.mjs';
 import { parseHtmlToAst } from '../src/hud-injector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -325,7 +325,335 @@ test('hud.js handleSend collapses overlay before RPC and does not set sent label
   const finallyBlock = body.slice(finallyIdx);
   assert.ok(!finallyBlock.includes('已发送') && !finallyBlock.includes('已填充'), 'finally block must not unconditionally set 已发送/已填充');
   assert.ok(body.includes('res.filledOnly'), 'handleSend must check res.filledOnly before starting generation watchdog');
-  assert.ok(content.includes('function fillGeminiComposerDom') && content.includes('function focusGeminiComposerDom'), 'hud.js must define pure-DOM composer helpers');
-  assert.ok(content.includes("document.execCommand('insertText'"), 'hud.js must fill composer via pure-DOM execCommand insertText');
-  assert.ok(body.includes('fillGeminiComposerDom('), 'handleSend must call fillGeminiComposerDom when filledOnly is true');
+  assert.ok(!content.includes("document.execCommand('insertText'"), 'hud.js must NOT use execCommand insertText (trips Gemini BotGuard)');
+  assert.ok(content.includes('function focusGeminiComposerDom') && content.includes('async function pasteIntoGeminiComposerViaOs'), 'hud.js must define pure-DOM focus and OS-paste helpers');
+  assert.ok(content.includes("rpc('triggerOsPaste'"), 'hud.js must invoke triggerOsPaste RPC');
+  assert.ok(content.includes('function captureViewportOrigin') && content.includes('function getGeminiComposerScreenPoint'), 'hud.js must calibrate viewport origin and compute composer screen point');
+  assert.ok(body.includes('viewportOrigin:'), 'handleSend must pass viewportOrigin in sendPrompt RPC');
+  assert.ok(content.includes('clickPoint,'), 'hud.js must pass clickPoint into triggerOsPaste RPC');
+  assert.ok(body.includes('pasteIntoGeminiComposerViaOs('), 'handleSend must call pasteIntoGeminiComposerViaOs when filledOnly is true');
+});
+
+test('triggerOsClickAt validates coordinates, enforces frontmost & window bounds guards, and maps accessibility errors', async () => {
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const res = await triggerOsClickAt({
+      x: 1050,
+      y: 780,
+      platform: plat,
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false, `execFile must not be called on ${plat}`);
+    assert.deepEqual(res, {
+      ok: false,
+      reason: 'unsupported_platform',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    });
+  }
+
+  for (const bad of [{ x: NaN, y: 100 }, { x: 100, y: undefined }]) {
+    let called = false;
+    const res = await triggerOsClickAt({
+      ...bad,
+      platform: 'darwin',
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false);
+    assert.deepEqual(res, {
+      ok: false,
+      reason: 'invalid_coordinates',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    });
+  }
+
+  let capturedCmd = '';
+  let capturedArgs = [];
+  const okRes = await triggerOsClickAt({
+    x: 1050.4,
+    y: 779.6,
+    allowedApps: ['Antigravity'],
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.equal(capturedCmd, 'osascript');
+  assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
+  assert.ok(capturedArgs[3].includes('CGEventCreateMouseEvent'));
+  assert.ok(capturedArgs[3].includes('CGEventPost'));
+  assert.deepEqual(capturedArgs.slice(4), ['1050', '780', 'Antigravity']);
+  assert.deepEqual(okRes, {
+    ok: true,
+    reason: 'clicked',
+    frontmostApp: 'Antigravity',
+    method: 'os_cgevent_click',
+    needsAccessibilityPermission: false,
+  });
+
+  assert.deepEqual(
+    await triggerOsClickAt({
+      x: 100,
+      y: 100,
+      platform: 'darwin',
+      execFile: async () => ({ stdout: 'NOT_FRONTMOST:Google Chrome\n' }),
+    }),
+    {
+      ok: false,
+      reason: 'not_frontmost',
+      frontmostApp: 'Google Chrome',
+      needsAccessibilityPermission: false,
+    }
+  );
+
+  assert.deepEqual(
+    await triggerOsClickAt({
+      x: 100,
+      y: 100,
+      platform: 'darwin',
+      execFile: async () => ({ stdout: 'OUT_OF_BOUNDS:Antigravity\n' }),
+    }),
+    {
+      ok: false,
+      reason: 'out_of_bounds',
+      frontmostApp: 'Antigravity',
+      needsAccessibilityPermission: false,
+    }
+  );
+
+  for (const execFile of [
+    async () => ({ stdout: 'ACCESSIBILITY_DENIED\n' }),
+    async () => { const e = new Error('(-1002) not allowed'); e.stderr = e.message; throw e; },
+    async () => { const e = new Error('assistive access (-1719)'); e.stderr = e.message; throw e; },
+  ]) {
+    const denied = await triggerOsClickAt({ x: 100, y: 100, platform: 'darwin', execFile });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.reason, 'accessibility_denied');
+    assert.equal(denied.needsAccessibilityPermission, true);
+  }
+});
+
+test('triggerOsPasteShortcut clicks clickPoint first and supports selectAllBeforePaste', async () => {
+  const order = [];
+  let keyScript = '';
+  const okRes = await triggerOsPasteShortcut({
+    platform: 'darwin',
+    allowedApps: ['Antigravity'],
+    clickPoint: { x: 960, y: 760 },
+    selectAllBeforePaste: true,
+    focusAfterClickMs: 0,
+    triggerOsClickAtFn: async (opts) => {
+      order.push(`click:${opts.x},${opts.y}`);
+      return { ok: true, reason: 'clicked', frontmostApp: 'Antigravity', method: 'os_cgevent_click', needsAccessibilityPermission: false };
+    },
+    execFile: async (cmd, args) => {
+      order.push('keystroke');
+      keyScript = args[1];
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.deepEqual(order, ['click:960,760', 'keystroke']);
+  assert.ok(keyScript.includes('key code 0 using command down'));
+  assert.ok(keyScript.includes('key code 9 using command down'));
+  assert.deepEqual(okRes, {
+    ok: true,
+    reason: 'pasted',
+    frontmostApp: 'Antigravity',
+    method: 'os_click_and_cmd_v',
+    clicked: true,
+    needsAccessibilityPermission: false,
+  });
+
+  // Aborting on click failure must NOT send any keystroke
+  for (const reason of ['out_of_bounds', 'not_frontmost', 'accessibility_denied']) {
+    let keyCalled = false;
+    const aborted = await triggerOsPasteShortcut({
+      platform: 'darwin',
+      clickPoint: { x: 10, y: 10 },
+      focusAfterClickMs: 0,
+      triggerOsClickAtFn: async () => ({
+        ok: false,
+        reason,
+        frontmostApp: 'Antigravity',
+        needsAccessibilityPermission: reason === 'accessibility_denied',
+      }),
+      execFile: async () => {
+        keyCalled = true;
+        return { stdout: 'OK:Antigravity\n' };
+      },
+    });
+    assert.equal(keyCalled, false, `Must NOT send keystroke when click fails with ${reason}`);
+    assert.equal(aborted.ok, false);
+    assert.equal(aborted.reason, reason);
+  }
+});
+
+test('triggerOsPasteShortcut enforces frontmost app guard, maps macOS accessibility errors, and degrades on non-darwin', async () => {
+  // Non-darwin platforms must degrade without invoking execFile
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const res = await triggerOsPasteShortcut({
+      platform: plat,
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false, `execFile must not be called on ${plat}`);
+    assert.deepEqual(res, {
+      ok: false,
+      reason: 'unsupported_platform',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    });
+  }
+
+  // macOS success with frontmost allowlist passed via argv
+  let capturedCmd = '';
+  let capturedArgs = [];
+  const okRes = await triggerOsPasteShortcut({
+    platform: 'darwin',
+    allowedApps: ['Antigravity', '  ', 'Electron'],
+    execFile: async (cmd, args) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.equal(capturedCmd, 'osascript');
+  assert.equal(capturedArgs[0], '-e');
+  assert.ok(capturedArgs[1].includes('key code 9 using command down'));
+  assert.deepEqual(capturedArgs.slice(2), ['Antigravity', 'Electron']);
+  assert.deepEqual(okRes, {
+    ok: true,
+    reason: 'pasted',
+    frontmostApp: 'Antigravity',
+    method: 'os_key_code_cmd_v',
+    clicked: false,
+    needsAccessibilityPermission: false,
+  });
+
+  // macOS not frontmost -> refuses paste
+  const nonFrontRes = await triggerOsPasteShortcut({
+    platform: 'darwin',
+    allowedApps: ['Antigravity'],
+    execFile: async () => ({ stdout: 'NOT_FRONTMOST:WeChat\n' }),
+  });
+  assert.deepEqual(nonFrontRes, {
+    ok: false,
+    reason: 'not_frontmost',
+    frontmostApp: 'WeChat',
+    needsAccessibilityPermission: false,
+  });
+
+  // macOS accessibility permission denied (Chinese + English + -25211)
+  for (const errMsg of [
+    'execution error: osascript 不允许发送按键。 (1002)',
+    'System Events got an error: osascript is not allowed assistive access. (-1719)',
+    'Error (-25211): UI scripting disabled',
+  ]) {
+    const denied = await triggerOsPasteShortcut({
+      platform: 'darwin',
+      execFile: async () => {
+        const err = new Error(errMsg);
+        err.stderr = errMsg;
+        throw err;
+      },
+    });
+    assert.equal(denied.ok, false);
+    assert.equal(denied.reason, 'accessibility_denied', `Expected accessibility_denied for: ${errMsg}`);
+    assert.equal(denied.needsAccessibilityPermission, true);
+  }
+
+  // Generic osascript failure
+  const failRes = await triggerOsPasteShortcut({
+    platform: 'darwin',
+    execFile: async () => { throw new Error('boom timeout'); },
+  });
+  assert.equal(failRes.ok, false);
+  assert.equal(failRes.reason, 'osascript_failed');
+  assert.equal(failRes.needsAccessibilityPermission, false);
+});
+
+test('bridge.config.json enables sender.osPaste and index.mjs exposes triggerOsPaste handler', () => {
+  const bridgeConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/bridge.config.json'), 'utf8'));
+  assert.equal(bridgeConfig.sender?.osPaste, true, 'bridge.config.json must enable sender.osPaste');
+
+  const indexSrc = fs.readFileSync(path.resolve(__dirname, '../src/index.mjs'), 'utf8');
+  assert.ok(indexSrc.includes('triggerOsPaste:'), 'index.mjs must define triggerOsPaste handler');
+  assert.ok(indexSrc.includes('triggerOsPasteShortcut('), 'index.mjs triggerOsPaste must call triggerOsPasteShortcut');
+});
+
+test('writeClipboardFilePaths and writeClipboardImageFile pass paths via JXA argv and degrade cleanly', async () => {
+  // Non-darwin platforms must degrade without invoking execFile
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const execFile = async () => { called = true; return { stdout: 'OK\n' }; };
+    assert.equal(await writeClipboardFilePaths(['/tmp/a.png'], { platform: plat, execFile }), false);
+    assert.equal(await writeClipboardImageFile('/tmp/a.png', { platform: plat, execFile }), false);
+    assert.equal(called, false, `execFile must not be called on ${plat}`);
+  }
+
+  // Empty/whitespace inputs must degrade without invoking execFile
+  {
+    let called = false;
+    const execFile = async () => { called = true; return { stdout: 'OK\n' }; };
+    assert.equal(await writeClipboardFilePaths([], { platform: 'darwin', execFile }), false);
+    assert.equal(await writeClipboardFilePaths(['   ', ''], { platform: 'darwin', execFile }), false);
+    assert.equal(await writeClipboardImageFile('   ', { platform: 'darwin', execFile }), false);
+    assert.equal(called, false);
+  }
+
+  // macOS writeClipboardFilePaths passes paths strictly via argv
+  let capturedCmd = '';
+  let capturedArgs = [];
+  const okFiles = await writeClipboardFilePaths(['/tmp/shot.png', '  /tmp/notes.md  '], {
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      return { stdout: 'OK\n' };
+    },
+  });
+  assert.equal(okFiles, true);
+  assert.equal(capturedCmd, 'osascript');
+  assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
+  assert.ok(capturedArgs[3].includes('fileURLWithPath'));
+  assert.ok(capturedArgs[3].includes('writeObjects'));
+  assert.deepEqual(capturedArgs.slice(4), ['/tmp/shot.png', '/tmp/notes.md']);
+
+  assert.equal(
+    await writeClipboardFilePaths(['/tmp/a.md'], { platform: 'darwin', execFile: async () => ({ stdout: 'ERR:write_objects_failed\n' }) }),
+    false
+  );
+  assert.equal(
+    await writeClipboardFilePaths(['/tmp/a.md'], { platform: 'darwin', execFile: async () => { throw new Error('osascript failed'); } }),
+    false
+  );
+
+  // macOS writeClipboardImageFile passes path strictly via argv
+  capturedCmd = '';
+  capturedArgs = [];
+  const okImg = await writeClipboardImageFile('/tmp/shot.png', {
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      capturedCmd = cmd;
+      capturedArgs = args;
+      return { stdout: 'OK\n' };
+    },
+  });
+  assert.equal(okImg, true);
+  assert.equal(capturedCmd, 'osascript');
+  assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
+  assert.ok(capturedArgs[3].includes('NSPasteboardTypePNG'));
+  assert.deepEqual(capturedArgs.slice(4), ['/tmp/shot.png']);
+
+  assert.equal(
+    await writeClipboardImageFile('/tmp/shot.png', { platform: 'darwin', execFile: async () => ({ stdout: 'ERR:read_failed\n' }) }),
+    false
+  );
+  assert.equal(
+    await writeClipboardImageFile('/tmp/shot.png', { platform: 'darwin', execFile: async () => { throw new Error('osascript failed'); } }),
+    false
+  );
 });

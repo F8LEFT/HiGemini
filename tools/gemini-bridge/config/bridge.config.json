@@ -57,6 +57,7 @@
   },
   "sender": {
     "autoSubmit": false,
+    "osPaste": true,
     "imageUploadTimeoutMs": 15000,
     "navigationTimeoutMs": 20000,
     "newUrlCaptureTimeoutMs": 20000,
