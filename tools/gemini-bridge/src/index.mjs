@@ -644,6 +644,7 @@ export async function startBridge(options = {}) {
         maxCandidates,
         workspaceRoot: targetWsRoot,
         excludedRelPaths,
+        sddInitialized: Boolean(loadedSdd.initialized),
       });
       const turns = selectedTurnIds !== null
         ? readRecentTurns(resolved.transcriptPath, selectedTurnIds.length, { ...parserOpts, selectedTurnIds })

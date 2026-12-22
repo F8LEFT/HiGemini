@@ -678,3 +678,54 @@ test('rankReferencedFilesAcrossTurns applies strict 4-tuple lexicographical sort
   );
   assert.deepEqual(ranked[0].turnNumbers, [10, 8]);
 });
+
+test('extractTurnFileReferences skips .agents/.claude/.cursor and SDD spec archives without blocking sandbox validation', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-refs-agents-specs-'));
+  try {
+    fs.mkdirSync(path.join(tmpWs, '.agents', 'skills', 'sdd-feature'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, '.claude'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'specs', '_templates'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'specs', '002-demo'), { recursive: true });
+
+    fs.writeFileSync(path.join(tmpWs, '.agents', 'sdd-manifest.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, '.agents', 'skills', 'sdd-feature', 'SKILL.md'), '# Skill\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, '.claude', 'notes.md'), '# Notes\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'specs', '_templates', 'spec.md'), '# Template\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'specs', '002-demo', 'spec.md'), '# Archived\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'specs', '002-demo', 'plan.md'), '# Plan\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'specs', 'latency-stats.csv'), 'p99,12\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'specs', 'api-v2.md'), '# API v2\n', 'utf8');
+
+    const text = [
+      '更新了 [manifest](.agents/sdd-manifest.json)、[skill](.agents/skills/sdd-feature/SKILL.md) 和 [claude](.claude/notes.md)。',
+      '模板 [tpl](specs/_templates/spec.md)、归档 [arch](specs/002-demo/spec.md) 与 [plan](specs/002-demo/plan.md)。',
+      '业务产物 [stats](specs/latency-stats.csv) 与 [api](specs/api-v2.md)。',
+    ].join('\n');
+
+    // SDD-initialized workspace skips .agents/.claude + specs/_templates + specs/NNN-*/{spec,plan,tasks}.md
+    const sddRefs = extractTurnFileReferences(text, { workspaceRoot: tmpWs, sddInitialized: true });
+    assert.deepEqual(
+      sddRefs.map((r) => r.relPath),
+      ['specs/latency-stats.csv', 'specs/api-v2.md']
+    );
+
+    // Non-SDD workspace still skips .agents/.claude, keeps all specs/ files
+    const nonSddRefs = extractTurnFileReferences(text, { workspaceRoot: tmpWs, sddInitialized: false });
+    assert.deepEqual(
+      nonSddRefs.map((r) => r.relPath),
+      [
+        'specs/latency-stats.csv',
+        'specs/api-v2.md',
+        'specs/002-demo/plan.md',
+        'specs/002-demo/spec.md',
+        'specs/_templates/spec.md',
+      ]
+    );
+
+    // Underlying sandbox MUST still allow .agents/* so handoff-indexer can index L4 edits
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, '.agents/sdd-manifest.json').ok, true);
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, '.agents/skills/sdd-feature/SKILL.md').ok, true);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});

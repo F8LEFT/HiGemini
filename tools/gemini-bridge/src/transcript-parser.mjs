@@ -584,6 +584,8 @@ const REF_CONFIG_JSON_BASENAME_RES = [
 ];
 const REF_REPORT_JSON_HINT_RE = /(?:report|stats|summary|result|metrics|benchmark|backtest)/i;
 const REF_ROOT_README_RE = /^README(?:\.[^/]+)?\.md$/i;
+const REF_AGENT_META_DIRS = new Set(['.agents', '.claude', '.cursor']);
+const SDD_SPEC_ARCHIVE_RE = /^specs\/(?:_templates\/|\d{3}-[^/]+\/(?:spec|plan|tasks)\.md$)/i;
 
 function classifyRefMetadata(relPath, ext) {
   const normalizedRel = String(relPath || '').split(path.sep).join('/');
@@ -787,6 +789,7 @@ export function extractTurnFileReferences(
     maxBytes = DEFAULT_REF_MAX_BYTES,
     speaker = 'assistant',
     excludedRelPaths = null,
+    sddInitialized = false,
     baseOffset = 0,
   } = {}
 ) {
@@ -826,6 +829,8 @@ export function extractTurnFileReferences(
     const checked = validateWorkspaceFileSandbox(workspaceRoot, hit.value, { maxBytes });
     if (!checked.ok) continue;
     if (excludedSet.has(checked.relPath) || REF_ROOT_README_RE.test(checked.relPath)) continue;
+    if (checked.relPath.split('/').some((seg) => REF_AGENT_META_DIRS.has(seg))) continue;
+    if (sddInitialized && SDD_SPEC_ARCHIVE_RE.test(checked.relPath)) continue;
 
     const mentionOrder = (Number(baseOffset) || 0) + (Number(hit.index) || 0);
     const prev = byRelPath.get(checked.relPath);
@@ -1196,16 +1201,19 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
       const rawUser = turn.rawUser || '';
       const rawAssistant = turn.rawAssistant || '';
       const excludedRelPaths = options.excludedRelPaths || null;
+      const sddInitialized = Boolean(options.sddInitialized);
       const userRefs = extractTurnFileReferences(rawUser, {
         workspaceRoot,
         speaker: 'user',
         excludedRelPaths,
+        sddInitialized,
         baseOffset: 0,
       });
       const assistantRefs = extractTurnFileReferences(rawAssistant, {
         workspaceRoot,
         speaker: 'assistant',
         excludedRelPaths,
+        sddInitialized,
         baseOffset: rawUser.length + 1,
       });
       referencedFiles = rankReferencedFilesAcrossTurns([
