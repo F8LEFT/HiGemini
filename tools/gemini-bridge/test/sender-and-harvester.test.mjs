@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, createContextNotesFile, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -1308,6 +1308,7 @@ test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforc
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
       sender: {
+        autoSubmit: true,
         contextAsFileThreshold: 0,
         navigationTimeoutMs: 2000,
         imageUploadTimeoutMs: 2000,
@@ -1337,6 +1338,7 @@ test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforc
         activeSession: { conversationId: 'conv-ref-test', transcriptPath },
         skipSessionRouting: true,
         sddManifest: null,
+        writeClipboardText: async () => true,
       }
     );
 
@@ -1377,6 +1379,7 @@ test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforc
           activeSession: null,
           skipSessionRouting: true,
           sddManifest: null,
+          writeClipboardText: async () => true,
         }
       ),
       /单次最多附带 10 个附件/
@@ -1567,6 +1570,7 @@ test('sendToGemini uses native filechooser single batch, triple stability gate, 
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
       sender: {
+        autoSubmit: true,
         contextAsFileThreshold: 0,
         navigationTimeoutMs: 2000,
         imageUploadTimeoutMs: 4000,
@@ -1597,6 +1601,7 @@ test('sendToGemini uses native filechooser single batch, triple stability gate, 
         skipSessionRouting: true,
         syncGlobal: true,
         sddManifest: null,
+        writeClipboardText: async () => true,
       }
     );
 
@@ -1611,10 +1616,10 @@ test('sendToGemini uses native filechooser single batch, triple stability gate, 
     assert.equal(untrustedClickCalled, false, 'Must NEVER fall back to untrusted el.click()');
     assert.equal(syntheticInputEventDispatched, false, 'Must NOT dispatch synthetic input/change events');
 
-    const selectAllIdx = events.findIndex((e) => e === 'key:Meta+A' || e === 'key:Control+A');
+    const selectAllIdx = events.findIndex((e) => e === 'key:Meta+a' || e === 'key:Control+a');
     const backspaceIdx = events.findIndex((e) => e === 'key:Backspace');
-    const insertIdx = events.findIndex((e) => e.startsWith('cdp:Input.insertText:'));
-    assert.ok(selectAllIdx >= 0 && backspaceIdx > selectAllIdx && insertIdx > backspaceIdx, 'Must clear residual text before Input.insertText');
+    const pasteIdx = events.findIndex((e) => e === 'key:Meta+v' || e === 'key:Control+v');
+    assert.ok(selectAllIdx >= 0 && backspaceIdx > selectAllIdx && pasteIdx > backspaceIdx, 'Must clear residual text before clipboard paste');
 
     assert.equal(fs.existsSync(path.join(tmpWs, '.antigravity')), false, 'Must NOT create workspace .antigravity/');
     const { lastSendNetworkPath } = getGlobalBridgePaths();
@@ -1720,6 +1725,7 @@ test('sendToGemini fails fast on upload network error without clicking send and 
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
       sender: {
+        autoSubmit: true,
         contextAsFileThreshold: 0,
         navigationTimeoutMs: 2000,
         imageUploadTimeoutMs: 2000,
@@ -1745,6 +1751,7 @@ test('sendToGemini fails fast on upload network error without clicking send and 
           activeSession: null,
           skipSessionRouting: true,
           sddManifest: null,
+          writeClipboardText: async () => true,
         }
       ),
       /附件上传网络请求失败/
@@ -1891,6 +1898,7 @@ test('sendToGemini holds gate across Scotty HTTP 308 resume chunks, waits for Pr
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
       sender: {
+        autoSubmit: true,
         contextAsFileThreshold: 0,
         navigationTimeoutMs: 2000,
         imageUploadTimeoutMs: 4000,
@@ -1916,6 +1924,7 @@ test('sendToGemini holds gate across Scotty HTTP 308 resume chunks, waits for Pr
         skipSessionRouting: true,
         syncGlobal: true,
         sddManifest: null,
+        writeClipboardText: async () => true,
       }
     );
 
@@ -2134,6 +2143,7 @@ test('bridge.config.json defaults enableNetworkDebugLog to false and production 
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
       sender: {
+        autoSubmit: true,
         contextAsFileThreshold: 0,
         navigationTimeoutMs: 2000,
         imageUploadTimeoutMs: 3000,
@@ -2158,6 +2168,7 @@ test('bridge.config.json defaults enableNetworkDebugLog to false and production 
         skipSessionRouting: true,
         syncGlobal: true,
         sddManifest: null,
+        writeClipboardText: async () => true,
       }
     );
 
@@ -2340,4 +2351,478 @@ test('captureResponseProgressSnapshot does not misclassify long normal replies q
   };
   const longSnap = await captureResponseProgressSnapshot(longNormalPage);
   assert.equal(longSnap?.isRefusalFallback, false, 'Long normal reply quoting refusal phrase must NOT be flagged as refusal fallback');
+});
+
+test('classifyProcessSessionPreWarmRequest distinguishes init, setup, channel, and ignores terminate', () => {
+  assert.equal(
+    classifyProcessSessionPreWarmRequest('https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=52380&CVER=22', 'POST'),
+    'init'
+  );
+  assert.equal(
+    classifyProcessSessionPreWarmRequest('https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=x&SID=abc&RID=52381&AID=0', 'POST'),
+    'setup'
+  );
+  assert.equal(
+    classifyProcessSessionPreWarmRequest('https://geminiweb-pa.clients6.google.com/v1/processSession?gsessionid=x&VER=8&RID=rpc&SID=abc&AID=0&TYPE=xmlhttp', 'GET'),
+    'channel'
+  );
+  assert.equal(
+    classifyProcessSessionPreWarmRequest('https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&SID=abc&TYPE=terminate', 'POST'),
+    null
+  );
+  assert.equal(
+    classifyProcessSessionPreWarmRequest('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=ESY5D', 'POST'),
+    null
+  );
+});
+
+test('sendToGemini waits for processSession pre-warm init, setup, channel response, and settle buffer before clicking send', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prewarm-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-prewarm-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const prevDebugEnv = process.env.HI_GEMINI_NETWORK_DEBUG;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  delete process.env.HI_GEMINI_NETWORK_DEBUG;
+
+  try {
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let initDone = false;
+    let setupDone = false;
+    let channelResponded = false;
+    let channelRespondedAt = 0;
+    let sendClickedAt = 0;
+    let sawAllReadyAtSend = false;
+
+    const triggerPreWarm = () => {
+      const initReq = {
+        url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&RID=52380&CVER=22',
+        method: () => 'POST',
+      };
+      emit('request', initReq);
+      setTimeout(() => {
+        initDone = true;
+        emit('requestfinished', initReq);
+
+        const setupReq = {
+          url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=g1&SID=s1&RID=52381&AID=0',
+          method: () => 'POST',
+        };
+        const channelReq = {
+          url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?gsessionid=g1&VER=8&RID=rpc&SID=s1&AID=0&TYPE=xmlhttp',
+          method: () => 'GET',
+        };
+        emit('request', setupReq);
+        emit('request', channelReq);
+
+        setTimeout(() => {
+          setupDone = true;
+          emit('requestfinished', setupReq);
+        }, 50);
+
+        setTimeout(() => {
+          channelResponded = true;
+          channelRespondedAt = Date.now();
+          emit('response', { request: () => channelReq, status: () => 200 });
+          // Open GET channel never emits requestfinished while streaming
+        }, 60);
+      }, 40);
+    };
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        if (sel === 'button.send-button') {
+          sendClickedAt = Date.now();
+          sawAllReadyAtSend = initDone && setupDone && channelResponded;
+        }
+      },
+      async evaluate() { return false; },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatPreWarm',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (cmd) => {
+            if (cmd === 'Input.insertText') triggerPreWarm();
+          },
+          detach: async () => {},
+        }),
+      }),
+      keyboard: {
+        insertText: async () => triggerPreWarm(),
+        press: async (key) => {
+          if (key === 'Meta+v' || key === 'Control+v') triggerPreWarm();
+        },
+      },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async (_fn, arg) => {
+        if (arg && Array.isArray(arg.resSels)) {
+          return { supported: true, responseCount: 1, textLength: 5, snippet: 'hello', stopBtnVisible: false };
+        }
+        return { previewCount: 0, loadingCount: 0, errorCount: 0, scoped: true };
+      },
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        autoSubmit: true,
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 3000,
+        newUrlCaptureTimeoutMs: 2000,
+        preSendPauseMs: 0,
+        preWarmDetectWindowMs: 80,
+        preWarmSettleBufferMs: 60,
+        preWarmTimeoutMs: 1500,
+        enableNetworkDebugLog: false,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const res = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '测试预热门禁', turns: 0 },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+        writeClipboardText: async () => true,
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.textInsertMethod, 'clipboard_paste');
+    assert.equal(sawAllReadyAtSend, true, 'Send click must wait for initDone, setupDone, and channelResponded');
+    assert.ok(channelRespondedAt > 0, 'Channel response must have occurred before send');
+    assert.ok(
+      sendClickedAt - channelRespondedAt >= 50,
+      `Expected send click >=50ms after channel response (got ${sendClickedAt - channelRespondedAt}ms)`
+    );
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    assert.equal(fs.existsSync(lastSendNetworkPath), false, 'Pre-warm gate must NOT write last_send_network.json');
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    if (prevDebugEnv === undefined) delete process.env.HI_GEMINI_NETWORK_DEBUG;
+    else process.env.HI_GEMINI_NETWORK_DEBUG = prevDebugEnv;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('createProcessSessionPreWarmGate handles no pre-warm, timeout, and ignores terminate requests', async () => {
+  const createMockPage = () => {
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const counts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    return {
+      counts,
+      emit(type, payload) {
+        for (const fn of [...handlers[type]]) fn(payload);
+      },
+      on(type, fn) {
+        handlers[type].add(fn);
+        counts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        counts[type] -= 1;
+      },
+    };
+  };
+
+  // Case A: no pre-warm fired -> exits cleanly after detectWindowMs
+  const pageA = createMockPage();
+  const gateA = createProcessSessionPreWarmGate(pageA);
+  const resA = await gateA.waitUntilReady({ detectWindowMs: 40, minFallbackPauseMs: 0, settleBufferMs: 30, timeoutMs: 500, pollIntervalMs: 10 });
+  gateA.dispose();
+  assert.equal(resA.observedPreWarm, false);
+  assert.equal(resA.settled, true);
+  assert.equal(resA.timedOut, false);
+  assert.deepEqual(pageA.counts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+
+  // Case B: hanging setup/channel -> exits cleanly at timeoutMs
+  const pageB = createMockPage();
+  const gateB = createProcessSessionPreWarmGate(pageB);
+  const hangingSetup = {
+    url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=g2&SID=s2&RID=52381&AID=0',
+    method: () => 'POST',
+  };
+  pageB.emit('request', hangingSetup);
+  const resB = await gateB.waitUntilReady({ detectWindowMs: 40, minFallbackPauseMs: 0, settleBufferMs: 20, timeoutMs: 120, pollIntervalMs: 15 });
+  gateB.dispose();
+  assert.equal(resB.observedPreWarm, true);
+  assert.equal(resB.settled, false);
+  assert.equal(resB.timedOut, true);
+  assert.deepEqual(pageB.counts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+
+  // Case C: TYPE=terminate from previous turn is ignored
+  const pageC = createMockPage();
+  const gateC = createProcessSessionPreWarmGate(pageC);
+  const terminateReq = {
+    url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8&gsessionid=g3&SID=s3&RID=52384&TYPE=terminate',
+    method: () => 'POST',
+  };
+  pageC.emit('request', terminateReq);
+  const resC = await gateC.waitUntilReady({ detectWindowMs: 40, minFallbackPauseMs: 0, settleBufferMs: 30, timeoutMs: 500, pollIntervalMs: 10 });
+  gateC.dispose();
+  assert.equal(resC.observedPreWarm, false);
+  assert.equal(resC.settled, true);
+  assert.equal(resC.timedOut, false);
+  assert.deepEqual(pageC.counts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+});
+
+test('bridge.config.json defaults autoSubmit to false and sendToGemini copies prompt to clipboard with zero synthetic input clicks/keys', async () => {
+  const bridgeConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/bridge.config.json'), 'utf8'));
+  assert.equal(bridgeConfig.sender?.autoSubmit, false, 'bridge.config.json must default sender.autoSubmit to false');
+
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fill-only-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fill-only-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const prevDebugEnv = process.env.HI_GEMINI_NETWORK_DEBUG;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  delete process.env.HI_GEMINI_NETWORK_DEBUG;
+
+  try {
+    const csvPath = path.join(tmpWs, 'metrics.csv');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let menuOpen = false;
+    let previewCount = 0;
+    let uploadDone = false;
+    let clipboardText = '';
+    let pressedKeys = [];
+    let allClicks = [];
+    let inputClicked = false;
+    let cdpInsertCalled = false;
+    let sendClicked = false;
+    let enterPressed = false;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel === "button[aria-label*='Upload & tools']") return 1;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return 1;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel === "button[aria-label*='Upload & tools']") return true;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return true;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        allClicks.push(sel);
+        if (sel === "button[aria-label*='Upload & tools']") menuOpen = true;
+        else if (sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') menuOpen = false;
+        else if (sel.includes('contenteditable')) inputClicked = true;
+        else if (sel === 'button.send-button') sendClicked = true;
+      },
+      async evaluate() {
+        return false;
+      },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatFillOnly',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async waitForEvent() {
+        return {
+          async setFiles(files) {
+            previewCount += files.length;
+            const req = {
+              url: () => 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/ProcessFile',
+              method: () => 'POST',
+            };
+            emit('request', req);
+            setTimeout(() => {
+              emit('response', { request: () => req, status: () => 200 });
+              uploadDone = true;
+              emit('requestfinished', req);
+            }, 30);
+          },
+        };
+      },
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (cmd, params) => {
+            if (cmd === 'Input.insertText') {
+              cdpInsertCalled = true;
+              clipboardText = params?.text || clipboardText;
+            }
+          },
+          detach: async () => {},
+        }),
+      }),
+      keyboard: {
+        insertText: async () => {},
+        press: async (key) => {
+          pressedKeys.push(key);
+          if (key === 'Enter') enterPressed = true;
+        },
+      },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async () => ({ previewCount, loadingCount: 0, errorCount: 0, scoped: true }),
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 3000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 10,
+        minNetworkObserveMs: 60,
+        enableNetworkDebugLog: false,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    // Case A: Default fill-only with text + attachment -> uploads attachment, copies text to clipboard, zero .ql-editor click/keys
+    const res = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '手动按回车发送测试', turns: 0, workspaceAttachmentPaths: ['metrics.csv'] },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+        writeClipboardText: async (t) => {
+          clipboardText = t;
+          return true;
+        },
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.filledOnly, true);
+    assert.equal(res.sentVia, 'manual_paste_enter');
+    assert.equal(res.textInsertMethod, 'clipboard_only');
+    assert.equal(res.promptText, '手动按回车发送测试');
+    assert.equal(res.filledSummary, '含 1 个附件');
+    assert.match(res.message, /剪贴板/);
+    assert.match(res.message, /Enter/);
+    assert.equal(uploadDone, true, 'Attachment upload must still settle via ProcessFile 200');
+    assert.equal(clipboardText, '手动按回车发送测试');
+    assert.equal(inputClicked, false, 'Pure clipboard mode must NEVER click .ql-editor');
+    assert.equal(pressedKeys.length, 0, 'Pure clipboard mode must NEVER send synthetic keyboard presses');
+    assert.equal(cdpInsertCalled, false, 'Pure clipboard mode must NEVER call Input.insertText');
+    assert.equal(sendClicked, false, 'Fill-only default must NEVER click send button');
+    assert.equal(enterPressed, false, 'Fill-only default must NEVER press Enter');
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    assert.equal(fs.existsSync(lastSendNetworkPath), false, 'Fill-only mode must NOT write last_send_network.json');
+
+    // Case B: Default fill-only with 0 attachments & no tool -> ZERO locator clicks of any kind
+    allClicks = [];
+    pressedKeys = [];
+    clipboardText = '';
+    inputClicked = false;
+    cdpInsertCalled = false;
+    const pureTextRes = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '零事件纯剪贴板测试', turns: 0 },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+        writeClipboardText: async (t) => {
+          clipboardText = t;
+          return true;
+        },
+      }
+    );
+    assert.equal(pureTextRes.ok, true);
+    assert.equal(pureTextRes.textInsertMethod, 'clipboard_only');
+    assert.equal(pureTextRes.promptText, '零事件纯剪贴板测试');
+    assert.equal(pureTextRes.filledSummary, '');
+    assert.equal(clipboardText, '零事件纯剪贴板测试');
+    assert.equal(allClicks.length, 0, `Pure text clipboard copy must make ZERO clicks (got ${allClicks.join(',')})`);
+    assert.equal(pressedKeys.length, 0, 'Pure text clipboard copy must send ZERO keyboard presses');
+
+    // Case C: writeClipboardText returns false -> falls back cleanly to CDP Input.insertText
+    pressedKeys = [];
+    cdpInsertCalled = false;
+    const failCopyRes = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '写入失败回退测试', turns: 0 },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+        writeClipboardText: async () => false,
+      }
+    );
+    assert.equal(failCopyRes.ok, true);
+    assert.equal(failCopyRes.textInsertMethod, 'cdp_insert_text');
+    assert.equal(cdpInsertCalled, true, 'Must fall back to Input.insertText when clipboard write fails');
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    if (prevDebugEnv === undefined) delete process.env.HI_GEMINI_NETWORK_DEBUG;
+    else process.env.HI_GEMINI_NETWORK_DEBUG = prevDebugEnv;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
 });

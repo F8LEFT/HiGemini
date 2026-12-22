@@ -323,5 +323,9 @@ test('hud.js handleSend collapses overlay before RPC and does not set sent label
   const finallyIdx = body.indexOf('} finally {');
   assert.ok(finallyIdx > 0, 'finally block missing in handleSend');
   const finallyBlock = body.slice(finallyIdx);
-  assert.ok(!finallyBlock.includes('已发送'), 'finally block must not unconditionally set 已发送');
+  assert.ok(!finallyBlock.includes('已发送') && !finallyBlock.includes('已填充'), 'finally block must not unconditionally set 已发送/已填充');
+  assert.ok(body.includes('res.filledOnly'), 'handleSend must check res.filledOnly before starting generation watchdog');
+  assert.ok(content.includes('function fillGeminiComposerDom') && content.includes('function focusGeminiComposerDom'), 'hud.js must define pure-DOM composer helpers');
+  assert.ok(content.includes("document.execCommand('insertText'"), 'hud.js must fill composer via pure-DOM execCommand insertText');
+  assert.ok(body.includes('fillGeminiComposerDom('), 'handleSend must call fillGeminiComposerDom when filledOnly is true');
 });

@@ -661,7 +661,7 @@ export async function startBridge(options = {}) {
     sendPrompt: async ({ page, data }) => pageOpGuard.runExclusive(page, 'send', async () => {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
-      pushProgress(page, '⏳ 正在发送图文...', 'info').catch(() => {});
+      pushProgress(page, config.sender?.autoSubmit ? '⏳ 正在发送图文...' : '⏳ 正在填充内容与附件...', 'info').catch(() => {});
       try {
         const result = await sendToGemini(page, data, {
           workspaceRoot: targetWsRoot,

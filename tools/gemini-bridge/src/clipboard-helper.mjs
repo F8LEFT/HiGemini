@@ -237,7 +237,12 @@ export function writeClipboardText(text) {
       args = ['-selection', 'clipboard'];
     }
 
-    const child = spawn(cmd, args, { stdio: ['pipe', 'ignore', 'ignore'] });
+    const child = spawn(cmd, args, {
+      stdio: ['pipe', 'ignore', 'ignore'],
+      env: process.platform === 'darwin'
+        ? { ...process.env, LANG: process.env.LANG || 'en_US.UTF-8', LC_CTYPE: 'UTF-8' }
+        : process.env,
+    });
     let finished = false;
     const done = (ok) => {
       if (finished) return;

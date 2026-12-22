@@ -1056,6 +1056,7 @@ export async function harvestLatestResponse(page, options, deps) {
         onStateChanged,
         rawTextOverride: promptsConfig.summarizeTemplate,
         skipSessionRouting: true,
+        autoSubmit: true,
         syncGlobal: Boolean(deps.syncGlobal),
       }
     );

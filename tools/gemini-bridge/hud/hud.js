@@ -203,6 +203,15 @@
   const WATCHDOG_WARN_MS = 20000;
   const WATCHDOG_MAX_MS = 240000;
   const REFUSAL_FALLBACK_RE = /我只是一个(?:语言模型|文本\s*AI)|超出了我的程序逻辑范畴|你已停止(?:生成|此回复|回答)|已停止(?:生成|回答)|You stopped this response|I(?:'m| am) (?:just )?a (?:language model|text-based AI)/i;
+  const GEMINI_INPUT_SELECTORS = [
+    "rich-textarea div[contenteditable='true']",
+    "div[contenteditable='true'][role='textbox']",
+    "div[role='textbox'][aria-label*='Gemini']",
+    "div[role='textbox'][aria-label*='prompt']",
+    "div[role='textbox'][aria-label*='输入']",
+    "textarea[aria-label*='prompt']",
+    "div[contenteditable='true']",
+  ];
   const STOP_BUTTON_SELECTORS = [
     "button[aria-label*='Stop response']",
     "button[aria-label*='Stop generating']",
@@ -355,7 +364,7 @@
     buttonResetTimer = setTimeout(() => {
       if (!state.busy) {
         harvestBtn.textContent = normalHarvestLabel();
-        sendLabel.textContent = '🚀 发送';
+        sendLabel.textContent = '✨ 填入';
       }
     }, delayMs);
   }
@@ -1970,12 +1979,12 @@
     sendBtn.disabled = true;
     harvestBtn.disabled = true;
     stopGenerationWatchdog({ hide: true });
-    sendLabel.textContent = '⏳ 发送中…';
+    sendLabel.textContent = '⏳ 填充中…';
     // Collapse drawer & hide #ag-backdrop BEFORE Playwright interacts with Gemini's input/send button
     setWsPopoverOpen(false);
     setPopoverOpen(false);
     setExpanded(false);
-    showToast('⏳ 正在向 Gemini 注入内容与附件…', 'info', 0);
+    showToast('⏳ 正在向 Gemini 输入框填充内容与附件…', 'info', 0);
     try {
       const res = await rpc('sendPrompt', {
         intentModeId: draftIntentModeId,
@@ -1995,7 +2004,9 @@
       if (res && res.state) applyServerState(res.state);
       if (text.trim().length > 0) {
         state.lastSentUserInput = text.trim();
-        startGenerationWatchdog(res && res.responseBaselineCount);
+        if (!(res && res.filledOnly)) {
+          startGenerationWatchdog(res && res.responseBaselineCount);
+        }
       }
       promptInput.value = '';
       autoResizeTextarea();
@@ -2024,8 +2035,28 @@
       renderWorkspaceSummary();
       renderRefQuickBar();
       renderImages();
-      sendLabel.textContent = '✅ 已发送';
-      showToast(res && res.message ? res.message : '✅ 已发送至 Gemini', 'success', 3500);
+      if (res && res.filledOnly) {
+        const fillText = typeof res.promptText === 'string' ? res.promptText : '';
+        const summary = res.filledSummary ? `（${res.filledSummary}）` : '';
+        const warn = res.warnSuffix || '';
+        if (fillText.trim().length > 0) {
+          const domFilled = fillGeminiComposerDom(fillText);
+          sendLabel.textContent = '✅ 已填充';
+          if (domFilled) {
+            showToast(`✅ 已填入 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
+          } else {
+            focusGeminiComposerDom();
+            showToast(res.message || `✅ 提示词已复制到剪贴板${summary}${warn}，请在输入框按 ⌘V + Enter 发送`, 'success', 5000);
+          }
+        } else {
+          focusGeminiComposerDom();
+          sendLabel.textContent = '✅ 已填充';
+          showToast(res.message || `✅ 已上传至 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
+        }
+      } else {
+        sendLabel.textContent = '✅ 已发送';
+        showToast(res && res.message ? res.message : '✅ 已发送至 Gemini', 'success', 3500);
+      }
     } catch (err) {
       // Restore draft text and attachments on failure so nothing is lost
       promptInput.value = draftText;
@@ -2052,8 +2083,8 @@
       renderWorkspaceSummary();
       renderRefQuickBar();
       renderImages();
-      sendLabel.textContent = '❌ 发送失败';
-      showToast(`发送失败: ${err.message || err}`, 'error', 8500);
+      sendLabel.textContent = '❌ 填充失败';
+      showToast(`填充失败: ${err.message || err}`, 'error', 8500);
     } finally {
       state.busy = false;
       state.busyKind = '';
@@ -2107,6 +2138,69 @@
       }
       const rect = el.getBoundingClientRect();
       return rect.width > 0 && rect.height > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  function findGeminiComposerEl() {
+    for (const sel of GEMINI_INPUT_SELECTORS) {
+      try {
+        const list = document.querySelectorAll(sel);
+        for (let i = 0; i < list.length; i += 1) {
+          if (isDomElementVisible(list[i])) return list[i];
+        }
+      } catch {}
+    }
+    return null;
+  }
+
+  function focusGeminiComposerDom() {
+    const el = findGeminiComposerEl();
+    if (!el || typeof el.focus !== 'function') return false;
+    try {
+      el.focus();
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  function fillGeminiComposerDom(text) {
+    const value = String(text || '');
+    if (!value.trim()) return false;
+    const el = findGeminiComposerEl();
+    if (!el) return false;
+    try {
+      if (typeof el.focus === 'function') el.focus();
+      const tag = String(el.tagName || '').toUpperCase();
+      if (tag === 'TEXTAREA' || tag === 'INPUT') {
+        if (typeof el.select === 'function') el.select();
+        document.execCommand('insertText', false, value);
+        return String(el.value || '').trim().length > 0;
+      }
+      if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel) {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          sel.removeAllRanges();
+          sel.addRange(range);
+        }
+      }
+      document.execCommand('insertText', false, value);
+      if (typeof document.createRange === 'function' && typeof window.getSelection === 'function') {
+        const sel = window.getSelection();
+        if (sel) {
+          const endRange = document.createRange();
+          endRange.selectNodeContents(el);
+          endRange.collapse(false);
+          sel.removeAllRanges();
+          sel.addRange(endRange);
+        }
+      }
+      if (typeof el.focus === 'function') el.focus();
+      return String(el.innerText || el.textContent || '').trim().length > 0;
     } catch {
       return false;
     }
@@ -2312,14 +2406,24 @@
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
-      startGenerationWatchdog(res && res.responseBaselineCount);
-      showToast(
-        interruptActiveGeneration
-          ? '✅ 已中断并纯文本重发上一句'
-          : '✅ 已纯文本重发上一句（不重复上传附件）',
-        'success',
-        3500
-      );
+      if (res && res.filledOnly) {
+        const domFilled = fillGeminiComposerDom(res.promptText || retryText);
+        if (domFilled) {
+          showToast('✅ 已填入上一句至 Gemini 输入框，请按 Enter 发送', 'success', 4500);
+        } else {
+          focusGeminiComposerDom();
+          showToast(res.message || '✅ 上一句已复制到剪贴板，请在输入框按 ⌘V + Enter 发送', 'success', 5000);
+        }
+      } else {
+        startGenerationWatchdog(res && res.responseBaselineCount);
+        showToast(
+          interruptActiveGeneration
+            ? '✅ 已中断并纯文本重发上一句'
+            : '✅ 已纯文本重发上一句（不重复上传附件）',
+          'success',
+          3500
+        );
+      }
     } catch (err) {
       if (fromSubpill) {
         watchdog.stage = 'recovery';

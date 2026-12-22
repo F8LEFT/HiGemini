@@ -16,6 +16,7 @@ import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } f
 import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
 import { loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
+import { writeClipboardText } from './clipboard-helper.mjs';
 
 export function extractGeminiChatId(url) {
   return extractChatIdFromUrl(url);
@@ -512,6 +513,226 @@ export async function interruptActiveGenerationIfNeeded(page, selectors = {}, op
       page.off('requestfailed', onDone);
     }
   }
+}
+
+const PROCESS_SESSION_URL_RE = /^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+\/processSession(?:\b|\?|$)/i;
+
+/**
+ * Classifies Gemini Web's WebChannel `processSession` pre-warm requests triggered
+ * when text is first inserted into the composer:
+ * - POST without SID -> `'init'` (`count=0`, obtains SID & gsessionid)
+ * - POST with SID -> `'setup'` (`ofs=0`, uploads initial session context)
+ * - GET with SID -> `'channel'` (`RID=rpc`, server push stream advancing AID 0 -> 2)
+ * - `TYPE=terminate` teardown or unrelated URLs -> `null`
+ */
+export function classifyProcessSessionPreWarmRequest(url, method = 'GET') {
+  const rawUrl = String(url || '');
+  if (!rawUrl || !PROCESS_SESSION_URL_RE.test(rawUrl)) return null;
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  const typeParam = (parsed.searchParams.get('TYPE') || '').toLowerCase();
+  if (typeParam === 'terminate') return null;
+
+  const upperMethod = String(method || 'GET').toUpperCase();
+  const hasSid = Boolean(parsed.searchParams.get('SID'));
+  if (upperMethod === 'POST') {
+    return hasSid ? 'setup' : 'init';
+  }
+  if (upperMethod === 'GET') {
+    return hasSid ? 'channel' : null;
+  }
+  return null;
+}
+
+/**
+ * Ephemeral, in-memory, per-page gate that observes Gemini Web's 2-RTT
+ * `processSession` pre-warm after `Input.insertText` so the send click does not
+ * race ahead with `AID=0`. Performs zero disk logging and holds zero global state.
+ */
+export function createProcessSessionPreWarmGate(page) {
+  const canObserve = Boolean(typeof page?.on === 'function' && typeof page?.off === 'function');
+  let disposed = false;
+  let seenInit = false;
+  let initDone = false;
+  let initFinishedAt = 0;
+  let seenSetup = false;
+  let setupDone = false;
+  let seenChannel = false;
+  let channelResponded = false;
+  let channelFailed = false;
+  const activeInFlight = new Set();
+  const reqKinds = new WeakMap();
+
+  const onRequest = (req) => {
+    if (disposed || !req) return;
+    const url = typeof req.url === 'function' ? req.url() : '';
+    const method = typeof req.method === 'function' ? req.method() : 'GET';
+    const kind = classifyProcessSessionPreWarmRequest(url, method);
+    if (!kind) return;
+    reqKinds.set(req, kind);
+    if (kind === 'init') {
+      seenInit = true;
+      initDone = false;
+      activeInFlight.add(req);
+    } else if (kind === 'setup') {
+      seenSetup = true;
+      setupDone = false;
+      activeInFlight.add(req);
+    } else if (kind === 'channel') {
+      seenChannel = true;
+    }
+  };
+
+  const onResponse = (res) => {
+    if (disposed || !res) return;
+    const req = typeof res.request === 'function' ? res.request() : null;
+    if (!req) return;
+    const kind = reqKinds.get(req);
+    if (kind === 'channel') {
+      channelResponded = true;
+    }
+  };
+
+  const onRequestFinished = (req) => {
+    if (disposed || !req) return;
+    const kind = reqKinds.get(req);
+    if (!kind) return;
+    activeInFlight.delete(req);
+    if (kind === 'init') {
+      initDone = true;
+      initFinishedAt = Date.now();
+    } else if (kind === 'setup') {
+      setupDone = true;
+    } else if (kind === 'channel') {
+      channelResponded = true;
+    }
+  };
+
+  const onRequestFailed = (req) => {
+    if (disposed || !req) return;
+    const kind = reqKinds.get(req);
+    if (!kind) return;
+    activeInFlight.delete(req);
+    if (kind === 'init') {
+      initDone = true;
+      initFinishedAt = Date.now();
+    } else if (kind === 'setup') {
+      setupDone = true;
+    } else if (kind === 'channel') {
+      channelFailed = true;
+    }
+  };
+
+  if (canObserve) {
+    page.on('request', onRequest);
+    page.on('response', onResponse);
+    page.on('requestfinished', onRequestFinished);
+    page.on('requestfailed', onRequestFailed);
+  }
+
+  function isReady(setupFollowupWindowMs) {
+    if (activeInFlight.size > 0) return false;
+    if (seenInit) {
+      if (!initDone) return false;
+      if (seenSetup && setupDone && (!seenChannel || channelResponded || channelFailed)) {
+        return true;
+      }
+      return initFinishedAt > 0 && Date.now() - initFinishedAt >= setupFollowupWindowMs;
+    }
+    return (!seenSetup || setupDone) && (!seenChannel || channelResponded || channelFailed);
+  }
+
+  async function waitUntilReady(options = {}) {
+    const detectWindowMs = Number.isFinite(options.detectWindowMs) ? Math.max(0, options.detectWindowMs) : 450;
+    const setupFollowupWindowMs = Number.isFinite(options.setupFollowupWindowMs) ? Math.max(0, options.setupFollowupWindowMs) : 600;
+    const settleBufferMs = Number.isFinite(options.settleBufferMs) ? Math.max(0, options.settleBufferMs) : 500;
+    const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(0, options.timeoutMs) : 4000;
+    const minFallbackPauseMs = Number.isFinite(options.minFallbackPauseMs) ? Math.max(0, options.minFallbackPauseMs) : 240;
+    const pollIntervalMs = Number.isFinite(options.pollIntervalMs) ? Math.max(5, options.pollIntervalMs) : 25;
+
+    if (!canObserve) {
+      if (minFallbackPauseMs > 0) {
+        await new Promise((r) => setTimeout(r, minFallbackPauseMs));
+      }
+      return {
+        observedPreWarm: false,
+        settled: true,
+        timedOut: false,
+        canObserve: false,
+      };
+    }
+
+    const startedAt = Date.now();
+    const deadline = startedAt + timeoutMs;
+    const noActivityWaitMs = Math.max(detectWindowMs, minFallbackPauseMs);
+
+    while (Date.now() < deadline) {
+      const hasPreWarmActivity = seenInit || seenSetup || seenChannel;
+      if (hasPreWarmActivity) {
+        if (isReady(setupFollowupWindowMs)) {
+          const waitMs = Math.min(settleBufferMs, Math.max(0, deadline - Date.now()));
+          if (waitMs > 0) {
+            await new Promise((r) => setTimeout(r, waitMs));
+          }
+          if (isReady(setupFollowupWindowMs)) {
+            return {
+              observedPreWarm: true,
+              settled: true,
+              timedOut: false,
+              canObserve: true,
+              seenInit,
+              seenSetup,
+              seenChannel,
+              channelResponded,
+            };
+          }
+          continue;
+        }
+      } else if (Date.now() - startedAt >= noActivityWaitMs) {
+        return {
+          observedPreWarm: false,
+          settled: true,
+          timedOut: false,
+          canObserve: true,
+          seenInit: false,
+          seenSetup: false,
+          seenChannel: false,
+          channelResponded: false,
+        };
+      }
+      await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    const hasPreWarmActivity = seenInit || seenSetup || seenChannel;
+    return {
+      observedPreWarm: hasPreWarmActivity,
+      settled: false,
+      timedOut: true,
+      canObserve: true,
+      seenInit,
+      seenSetup,
+      seenChannel,
+      channelResponded,
+    };
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    activeInFlight.clear();
+    if (canObserve) {
+      page.off('request', onRequest);
+      page.off('response', onResponse);
+      page.off('requestfinished', onRequestFinished);
+      page.off('requestfailed', onRequestFailed);
+    }
+  }
+
+  return { waitUntilReady, dispose };
 }
 
 /**
@@ -1503,27 +1724,61 @@ async function pasteImagesIntoInput(page, inputLocator, images, selectors, timeo
 
 async function insertTextIntoInput(page, inputLocator, text, options = {}) {
   const preSendPauseMs = Number.isFinite(options.preSendPauseMs) ? Math.max(0, options.preSendPauseMs) : 240;
+  const pasteVerifyDelayMs = Number.isFinite(options.pasteVerifyDelayMs) ? Math.max(0, options.pasteVerifyDelayMs) : 80;
+  const clipboardWriter = typeof options.writeClipboardText === 'function'
+    ? options.writeClipboardText
+    : writeClipboardText;
   await focusInputSafely(inputLocator);
 
-  // Clear residual ghost/placeholder text using native keyboard shortcuts
-  const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+  // Clear residual ghost/placeholder text using native lowercase keyboard shortcuts
+  const selectAllKey = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
+  const pasteKey = process.platform === 'darwin' ? 'Meta+v' : 'Control+v';
   await page.keyboard?.press?.(selectAllKey)?.catch?.(() => {});
   await page.keyboard?.press?.('Backspace')?.catch?.(() => {});
 
-  try {
-    const cdp = await page.context().newCDPSession(page);
+  let method = '';
+  const copied = await Promise.resolve(clipboardWriter(text)).catch(() => false);
+  if (copied && typeof page.keyboard?.press === 'function') {
+    let pasted = false;
     try {
-      await cdp.send('Input.insertText', { text });
-    } finally {
-      await cdp.detach().catch(() => {});
+      await page.keyboard.press(pasteKey);
+      pasted = true;
+    } catch {
+      pasted = false;
     }
-  } catch {
-    await page.keyboard.insertText(text);
+    if (pasted) {
+      if (pasteVerifyDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, pasteVerifyDelayMs));
+      }
+      const pastedLen = await inputLocator.evaluate((el) => (
+        String(el.innerText || el.textContent || el.value || '').trim().length
+      )).catch(() => null);
+      if (typeof pastedLen !== 'number' || pastedLen > 0) {
+        method = 'clipboard_paste';
+      }
+    }
+  }
+
+  // Fallback only if clipboard write/paste failed or left the input box empty
+  if (!method) {
+    try {
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        await cdp.send('Input.insertText', { text });
+        method = 'cdp_insert_text';
+      } finally {
+        await cdp.detach().catch(() => {});
+      }
+    } catch {
+      await page.keyboard.insertText(text);
+      method = 'keyboard_insert_text';
+    }
   }
 
   if (preSendPauseMs > 0) {
     await new Promise((r) => setTimeout(r, preSendPauseMs));
   }
+  return { method };
 }
 
 async function clickSendOrEnter(page, selectors, timeoutMs = 5000, options = {}) {
@@ -1641,6 +1896,15 @@ export async function sendToGemini(page, payload, deps) {
   const preSendPauseMs = Number.isFinite(config.sender?.preSendPauseMs)
     ? config.sender.preSendPauseMs
     : 240;
+  const preWarmDetectWindowMs = Number.isFinite(config.sender?.preWarmDetectWindowMs)
+    ? Math.max(0, config.sender.preWarmDetectWindowMs)
+    : 450;
+  const preWarmSettleBufferMs = Number.isFinite(config.sender?.preWarmSettleBufferMs)
+    ? Math.max(0, config.sender.preWarmSettleBufferMs)
+    : 500;
+  const preWarmTimeoutMs = Number.isFinite(config.sender?.preWarmTimeoutMs)
+    ? Math.max(200, config.sender.preWarmTimeoutMs)
+    : 4000;
   const networkPostSendWatchMs = Number.isFinite(config.sender?.networkPostSendWatchMs)
     ? config.sender.networkPostSendWatchMs
     : 90000;
@@ -1656,6 +1920,14 @@ export async function sendToGemini(page, payload, deps) {
   const postStopSyncGraceMs = Number.isFinite(config.sender?.postStopSyncGraceMs)
     ? config.sender.postStopSyncGraceMs
     : 900;
+  const autoSubmit = typeof deps.autoSubmit === 'boolean'
+    ? deps.autoSubmit
+    : (typeof payload?.autoSubmit === 'boolean'
+        ? payload.autoSubmit
+        : (typeof config.sender?.autoSubmit === 'boolean' ? config.sender.autoSubmit : false));
+  const clipboardWriter = typeof deps.writeClipboardText === 'function'
+    ? deps.writeClipboardText
+    : writeClipboardText;
   const shouldInterruptActiveGeneration = Boolean(payload?.interruptActiveGeneration);
 
   const attachments = Array.isArray(payload?.attachments) && payload.attachments.length > 0
@@ -1850,9 +2122,14 @@ export async function sendToGemini(page, payload, deps) {
       throw new Error('未在 Gemini 页面找到输入框（请确认已登录并核对 config/selectors.json）');
     }
 
-    // 3. Focus input (to expand collapsed bar) and reconcile sticky Gemini tool chips before sending
-    const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
-    const toolActivated = Boolean(toolState.toolActivated);
+    // 3. Reconcile sticky Gemini tool chips (skip synthetic input focus when fill-only & no tool requested)
+    let toolActivated = false;
+    if (autoSubmit || geminiTool) {
+      const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
+      toolActivated = Boolean(toolState.toolActivated);
+    } else {
+      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
+    }
 
     // 4. Unified attachment upload (ephemeral upload listener when attachments exist; disk logging only when debug flag enabled)
     const totalAttachments = attachments.length + extraDocFiles.length;
@@ -1880,25 +2157,72 @@ export async function sendToGemini(page, payload, deps) {
       }
     );
 
-    // 5. Insert text via native focus/clear/insertText + micro-pause, then click send with trusted events
-    if (promptText.trim().length > 0) {
-      await insertTextIntoInput(page, inputFound.locator, promptText, { preSendPauseMs });
-      if (networkMonitor) networkMonitor.markPhase('textInsertedAt');
-    }
-    const pendingUploadsAtSendClick = networkMonitor ? networkMonitor.getUploadState().activeCount : 0;
-    const responseBaseline = await captureResponseProgressSnapshot(page, selectors);
-    if (networkMonitor) {
-      networkMonitor.markPhase('sendClickedAt', {
-        pendingUploadsAtSendClick,
-        uploadChannel: uploadResult.channel,
+    // 5. Insert text via OS clipboard + native paste (Cmd+V / Ctrl+V); only auto-submit when explicitly enabled
+    let sendInfo = { sentVia: 'manual_enter' };
+    let textInsertMethod = '';
+    let pendingUploadsAtSendClick = 0;
+    let responseBaseline = null;
+
+    if (autoSubmit) {
+      if (promptText.trim().length > 0) {
+        const preWarmGate = createProcessSessionPreWarmGate(page);
+        try {
+          const insertRes = await insertTextIntoInput(page, inputFound.locator, promptText, {
+            preSendPauseMs: 0,
+            writeClipboardText: clipboardWriter,
+          });
+          textInsertMethod = insertRes?.method || '';
+          if (networkMonitor) networkMonitor.markPhase('textInsertedAt', { textInsertMethod });
+          const preWarmResult = await preWarmGate.waitUntilReady({
+            detectWindowMs: preWarmDetectWindowMs,
+            settleBufferMs: preWarmSettleBufferMs,
+            timeoutMs: preWarmTimeoutMs,
+            minFallbackPauseMs: preSendPauseMs,
+          });
+          if (networkMonitor) {
+            networkMonitor.markPhase('preWarmSettledAt', {
+              preWarmObserved: preWarmResult.observedPreWarm,
+              preWarmSettled: preWarmResult.settled,
+              preWarmTimedOut: preWarmResult.timedOut,
+            });
+          }
+        } finally {
+          preWarmGate.dispose();
+        }
+      }
+      pendingUploadsAtSendClick = networkMonitor ? networkMonitor.getUploadState().activeCount : 0;
+      responseBaseline = await captureResponseProgressSnapshot(page, selectors);
+      if (networkMonitor) {
+        networkMonitor.markPhase('sendClickedAt', {
+          pendingUploadsAtSendClick,
+          uploadChannel: uploadResult.channel,
+        });
+      }
+      sendInfo = await clickSendOrEnter(page, selectors, 6000, {
+        networkMonitor,
+        postEnabledSettleMs: uploadResult.count > 0 ? Math.min(250, uploadSettleBufferMs) : 0,
+        inputLocator: inputFound.locator,
       });
+      if (networkMonitor) networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
+    } else if (promptText.trim().length > 0) {
+      // Mode A pure clipboard copy: avoid any CDP mouse click or keyboard event on .ql-editor
+      const copied = await Promise.resolve(clipboardWriter(promptText)).catch(() => false);
+      if (copied) {
+        textInsertMethod = 'clipboard_only';
+        sendInfo = { sentVia: 'manual_paste_enter' };
+        if (networkMonitor) networkMonitor.markPhase('textCopiedToClipboardAt', { textInsertMethod });
+      } else {
+        const insertRes = await insertTextIntoInput(page, inputFound.locator, promptText, {
+          preSendPauseMs: 0,
+          writeClipboardText: async () => false,
+        });
+        textInsertMethod = insertRes?.method || '';
+        sendInfo = { sentVia: 'manual_enter' };
+        if (networkMonitor) networkMonitor.markPhase('textInsertedAt', { textInsertMethod });
+      }
+    } else {
+      sendInfo = { sentVia: 'manual_enter' };
     }
-    const sendInfo = await clickSendOrEnter(page, selectors, 6000, {
-      networkMonitor,
-      postEnabledSettleMs: uploadResult.count > 0 ? Math.min(250, uploadSettleBufferMs) : 0,
-      inputLocator: inputFound.locator,
-    });
-    if (networkMonitor) networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
 
     // 6. Session binding & counter update
     if (conversationId) {
@@ -1932,7 +2256,7 @@ export async function sendToGemini(page, payload, deps) {
             workspaceRoot,
             conversationId,
             activeSession?.transcriptPath || '',
-            newUrlTimeout,
+            autoSubmit ? newUrlTimeout : Math.max(newUrlTimeout, 180000),
             () => {
               if (typeof onStateChanged === 'function') onStateChanged();
             },
@@ -1947,8 +2271,10 @@ export async function sendToGemini(page, payload, deps) {
     const { lastSendNetworkPath } = getGlobalBridgePaths();
     writeSendDebugSnapshot(workspaceRoot, {
       ...debugSnapshot,
-      status: 'sent',
+      status: autoSubmit ? 'sent' : 'filled',
+      autoSubmit,
       sentVia: sendInfo.sentVia,
+      textInsertMethod,
       uploadChannel: uploadResult.channel,
       uploadSettled: uploadResult.settled,
       pendingUploadsAtSendClick,
@@ -1958,7 +2284,7 @@ export async function sendToGemini(page, payload, deps) {
       interruptedActiveGeneration: Boolean(interruptResult?.interrupted),
       finishedAt: new Date().toISOString(),
     });
-    if (enableNetworkDebugLog && networkMonitor) {
+    if (autoSubmit && enableNetworkDebugLog && networkMonitor) {
       networkMonitor.watchPostSendStream(networkPostSendWatchMs, {
         baselineResponseCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
         selectors,
@@ -1972,14 +2298,26 @@ export async function sendToGemini(page, payload, deps) {
     if (contextNotesFile) parts.push('含背景文档');
     if (geminiTool) parts.push(toolActivated ? `已开启 ${geminiTool}` : `未自动匹配 ${geminiTool} 按钮`);
     const warnSuffix = uploadResult.settled === false ? '（部分附件仍在上传，请留意 Gemini 状态）' : '';
+    const pasteShortcut = process.platform === 'darwin' ? '⌘V' : 'Ctrl+V';
+    const filledSummary = parts.length > 0 ? parts.join('，') : '';
+    const message = autoSubmit
+      ? `✅ 已发送至 Gemini${filledSummary ? `（${filledSummary}）` : ''}${warnSuffix}`
+      : (textInsertMethod === 'clipboard_only'
+          ? `✅ 提示词已复制到剪贴板${filledSummary ? `（${filledSummary}）` : ''}${warnSuffix}，请在输入框按 ${pasteShortcut} + Enter 发送`
+          : `✅ 已填充至 Gemini 输入框${filledSummary ? `（${filledSummary}）` : ''}${warnSuffix}，请按 Enter 发送`);
     return {
       ok: true,
+      filledOnly: !autoSubmit,
       sentVia: sendInfo.sentVia,
+      textInsertMethod,
+      promptText: !autoSubmit && promptText.trim().length > 0 ? promptText : '',
+      filledSummary,
+      warnSuffix,
       uploadChannel: uploadResult.channel,
       attachmentCount: uploadResult.count,
       responseBaselineCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
       interruptedActiveGeneration: Boolean(interruptResult?.interrupted),
-      message: `✅ 已发送至 Gemini${parts.length > 0 ? `（${parts.join('，')}）` : ''}${warnSuffix}`,
+      message,
     };
   } catch (err) {
     if (networkMonitor) {
