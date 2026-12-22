@@ -1884,6 +1884,36 @@
   flex-shrink: 0;
 }
 
+.ag-retry-plain-btn {
+  appearance: none;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-surface);
+  color: var(--ag-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 500;
+  height: 30px;
+  padding: 0 10px;
+  border-radius: 999px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background 110ms ease, border-color 110ms ease, color 110ms ease, opacity 110ms ease;
+}
+
+.ag-retry-plain-btn[hidden] {
+  display: none;
+}
+
+.ag-retry-plain-btn:hover:not(:disabled) {
+  border-color: var(--ag-accent);
+  color: var(--ag-accent);
+}
+
+.ag-retry-plain-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .ag-cancel-btn {
   appearance: none;
   border: none;

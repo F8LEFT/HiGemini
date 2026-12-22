@@ -151,6 +151,7 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-thumbs',
     'ag-image-hint',
     'ag-collapse-btn',
+    'ag-retry-plain-btn',
     'ag-send-btn',
     'ag-thumb-preview',
     'ag-path-tooltip',
@@ -256,6 +257,8 @@ test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, 
   assert.ok(codeOnly.includes("state.intentModeId = 'none'"), 'hud.js must reset intentModeId back to none on toggle-off / send');
   assert.ok(codeOnly.includes("selectIntentMode('architecture', { toggle: false })"), 'hud.js SDD init must force-enable architecture without toggling off');
   assert.ok(codeOnly.includes('自由提问'), 'hud.js must explain free-chat mode when no template is selected');
+  assert.ok(codeOnly.includes('handleRetryPlain') && codeOnly.includes('lastSentUserInput'), 'hud.js must wire plain-text retry button');
+  assert.ok(css.includes('.ag-retry-plain-btn'), 'hud.css must style .ag-retry-plain-btn');
   assert.ok(css.includes('.ag-ref-bar') && css.includes('.ag-ws-ref-section') && css.includes('.ag-file-chip.ref-file'), 'hud.css must style quick-attach surfaces');
   assert.ok(css.includes('.ag-ref-bar[data-compact="true"]') && css.includes('.ag-ws-ref-src'), 'hud.css must style compact P2 quick-bar and clickable source badges');
   execFileSync(process.execPath, ['--check', jsPath]);

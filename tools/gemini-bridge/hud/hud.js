@@ -171,6 +171,7 @@
   const thumbs = $('ag-thumbs');
   const imageHint = $('ag-image-hint');
   const collapseBtn = $('ag-collapse-btn');
+  const retryPlainBtn = $('ag-retry-plain-btn');
   const sendBtn = $('ag-send-btn');
   const sendLabel = $('ag-send-label');
   const thumbPreview = $('ag-thumb-preview');
@@ -214,6 +215,7 @@
     summarizeFirst: false,
     intentModeId: 'none',
     lastSentPreset: null,
+    lastSentUserInput: '',
     geminiTool: '',
     turns: 3,
     contextDensity: 'auto',
@@ -453,9 +455,11 @@
       state.turnCandidates = [];
       state.selectedTurnIds = null;
       state.intentModeId = 'none';
+      state.lastSentUserInput = '';
       renderPills();
       syncDensityButton();
       syncClipboardWatcher();
+      syncRetryPlainButton();
     }
     if (Number.isFinite(next.defaultTurns)) {
       state.defaultTurns = next.defaultTurns;
@@ -1939,6 +1943,7 @@
     state.busyKind = 'send';
     sendBtn.disabled = true;
     harvestBtn.disabled = true;
+    syncRetryPlainButton();
     sendLabel.textContent = '⏳ 发送中…';
     // Collapse drawer & hide #ag-backdrop BEFORE Playwright interacts with Gemini's input/send button
     setWsPopoverOpen(false);
@@ -1962,6 +1967,9 @@
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
+      if (text.trim().length > 0) {
+        state.lastSentUserInput = text.trim();
+      }
       promptInput.value = '';
       autoResizeTextarea();
       state.images = [];
@@ -2024,6 +2032,7 @@
       state.busyKind = '';
       sendBtn.disabled = false;
       harvestBtn.disabled = false;
+      syncRetryPlainButton();
       scheduleButtonRestore(2500);
     }
   }
@@ -2059,6 +2068,57 @@
       state.busyKind = '';
       harvestBtn.disabled = false;
       sendBtn.disabled = false;
+      syncRetryPlainButton();
+      scheduleButtonRestore(2500);
+    }
+  }
+
+  function syncRetryPlainButton() {
+    if (!retryPlainBtn) return;
+    const hasLast = Boolean(state.lastSentUserInput && state.lastSentUserInput.trim());
+    retryPlainBtn.hidden = !hasLast;
+    retryPlainBtn.disabled = state.busy || !hasLast;
+  }
+
+  async function handleRetryPlain() {
+    if (state.busy) return;
+    const retryText = (state.lastSentUserInput || '').trim();
+    if (!retryText) return;
+    state.busy = true;
+    state.busyKind = 'send';
+    sendBtn.disabled = true;
+    harvestBtn.disabled = true;
+    syncRetryPlainButton();
+    setWsPopoverOpen(false);
+    setPopoverOpen(false);
+    setExpanded(false);
+    showToast('⏳ 正在纯文本重发上一句（不重复附带日志/附件）…', 'info', 0);
+    try {
+      const res = await rpc('sendPrompt', {
+        intentModeId: 'none',
+        contextDensity: state.contextDensity,
+        userInput: retryText,
+        turns: 0,
+        selectedTurnIds: [],
+        attachments: [],
+        images: [],
+        workspaceFiles: [],
+        workspaceAttachmentPaths: [],
+        includeGitDiff: false,
+        sentBundleKeys: [],
+        geminiTool: '',
+        pageUrl: location.href,
+      });
+      if (res && res.state) applyServerState(res.state);
+      showToast('✅ 已纯文本重发上一句（不重复上传附件）', 'success', 3500);
+    } catch (err) {
+      showToast(`裸问重试失败: ${err.message || err}`, 'error', 6500);
+    } finally {
+      state.busy = false;
+      state.busyKind = '';
+      sendBtn.disabled = false;
+      harvestBtn.disabled = false;
+      syncRetryPlainButton();
       scheduleButtonRestore(2500);
     }
   }
@@ -2097,6 +2157,8 @@
     setPopoverOpen(false);
     try {
       const res = await rpc('newChat', {});
+      state.lastSentUserInput = '';
+      syncRetryPlainButton();
       if (res && res.state) applyServerState(res.state);
       showToast(res && res.message ? res.message : '已新建空白 Gemini 会话', 'info', 3000);
     } catch (err) {
@@ -2127,6 +2189,7 @@
   });
 
   harvestBtn.addEventListener('click', handleHarvest);
+  if (retryPlainBtn) retryPlainBtn.addEventListener('click', handleRetryPlain);
   sendBtn.addEventListener('click', handleSend);
 
   minimizeBtn.addEventListener('click', () => setMinimized(true));
@@ -2485,6 +2548,7 @@
   syncDensityButton();
   syncContextControls();
   syncHarvestButton();
+  syncRetryPlainButton();
   if (payload.initialState) applyServerState(payload.initialState);
   rpc('getState', { pageUrl: location.href })
     .then((res) => {
