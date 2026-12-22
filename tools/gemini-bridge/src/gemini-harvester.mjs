@@ -3,6 +3,7 @@ import path from 'node:path';
 import { createRequire } from 'node:module';
 import TurndownService from 'turndown';
 import { sendToGemini } from './gemini-sender.mjs';
+import { buildHandoffIndexHeader, prependOrReplaceHandoffIndex } from './handoff-indexer.mjs';
 
 const require = createRequire(import.meta.url);
 const turndownPluginGfm = require('turndown-plugin-gfm');
@@ -826,7 +827,7 @@ export async function extractCanvasFromDom(page, selectors) {
  * Saves harvested assets, Markdown spec files, and optional Canvas artifact to disk.
  * Exported for unit testing without Playwright.
  */
-export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new Date(), canvasArtifact = null) {
+export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new Date(), canvasArtifact = null, options = {}) {
   const assetsDir = path.join(specsDir, 'assets');
   fs.mkdirSync(assetsDir, { recursive: true });
 
@@ -860,7 +861,7 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
   const latestSpecPath = path.join(specsDir, 'latest-spec.md');
 
   let canvasInfo = {};
-  let finalMarkdown = markdown;
+  let bodyMarkdown = markdown;
   if (canvasArtifact && typeof canvasArtifact.content === 'string' && canvasArtifact.content.trim().length > 0) {
     const ext = String(canvasArtifact.ext || 'md').replace(/[^a-zA-Z0-9]/g, '').toLowerCase() || 'md';
     const canvasFilename = `canvas-${stamp}.${ext}`;
@@ -876,8 +877,20 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
     };
     const titleSuffix = canvasInfo.canvasTitle ? `（${canvasInfo.canvasTitle}）` : '';
     const headerNote = `> 🎨 关联 Canvas 原型产物：\`${canvasInfo.canvasRelPath}\`${titleSuffix}\n\n`;
-    finalMarkdown = `${headerNote}${markdown}`;
+    bodyMarkdown = `${headerNote}${markdown}`;
   }
+
+  const specRelPath = `.antigravity/specs/${specFilename}`;
+  const assetRelPaths = handoffAssetNames.map((n) => `.antigravity/specs/assets/${n}`);
+  const indexHeader = buildHandoffIndexHeader({
+    workspaceRoot: options?.workspaceRoot || '',
+    sourceSpecRelPath: specRelPath,
+    canvasRelPath: canvasInfo.canvasRelPath || '',
+    assetRelPaths,
+    markdown: bodyMarkdown,
+    manifest: options?.manifest,
+  });
+  const finalMarkdown = prependOrReplaceHandoffIndex(bodyMarkdown, indexHeader);
 
   fs.writeFileSync(specPath, finalMarkdown, 'utf8');
   fs.writeFileSync(latestSpecPath, finalMarkdown, 'utf8');
@@ -888,8 +901,8 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
     latestSpecPath,
     writtenAssetNames,
     handoffAssetNames,
-    specRelPath: `.antigravity/specs/${specFilename}`,
-    assetRelPaths: handoffAssetNames.map((n) => `.antigravity/specs/assets/${n}`),
+    specRelPath,
+    assetRelPaths,
     ...canvasInfo,
   };
 }
@@ -1073,11 +1086,14 @@ export async function harvestLatestResponse(page, options, deps) {
     : null;
 
   const markdown = htmlToGfmMarkdown(extracted.html);
-  const saved = writeHarvestArtifacts(specsDir, markdown, extracted.assets, new Date(), canvasArtifact);
+  const saved = writeHarvestArtifacts(specsDir, markdown, extracted.assets, new Date(), canvasArtifact, {
+    workspaceRoot,
+  });
 
   return {
     ok: true,
     ...saved,
+    imagePaths: saved.assetRelPaths,
     imageCount: saved.handoffAssetNames.length,
     markdownLength: markdown.length,
   };

@@ -135,6 +135,17 @@ test('neutralizeHandoffPrompt folds imperative spec handoff directives and /appl
     '应用最新定稿设计规范并执行落地清单'
   );
 
+  assert.equal(
+    neutralizeHandoffPrompt('/apply-gemini @.antigravity/specs/spec-20261222-160500.md'),
+    '应用设计规范 spec-20261222-160500.md 并执行落地清单'
+  );
+
+  const longNote = '请额外确保兼容窄屏 45% 宽度与深浅色主题切换并补充边界单测覆盖所有异常场景以及回滚路径验证';
+  assert.equal(
+    neutralizeHandoffPrompt(`/apply-gemini @.antigravity/specs/spec-20261222-160500.md ${longNote}`),
+    `应用设计规范 spec-20261222-160500.md 并执行落地清单（补充：${longNote}）`
+  );
+
   const formatted = formatTurnsForPrompt([{ user: withTwoAssets, assistant: '已完成。' }]);
   assert.ok(formatted.includes('应用设计规范 spec-20261219-171530.md（含 2 张配套设计图）并执行落地清单'));
   assert.equal(formatted.includes('严格按照其中的'), false);

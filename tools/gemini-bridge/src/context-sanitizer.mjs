@@ -171,11 +171,23 @@ export function neutralizeHandoffPrompt(text) {
     }
   );
 
-  out = out.replace(/^\s*\/apply-gemini(?:\s+([^\n]{1,60}))?\s*$/gm, (_, extra) => {
-    const note = String(extra || '').trim();
-    return note
-      ? `应用最新定稿设计规范并执行落地清单（补充：${note}）`
-      : '应用最新定稿设计规范并执行落地清单';
+  out = out.replace(/^\s*\/apply-gemini(?:\s+([^\r\n]+))?\s*$/gm, (_, extra) => {
+    const rawArg = String(extra || '').trim();
+    if (!rawArg) {
+      return '应用最新定稿设计规范并执行落地清单';
+    }
+    const specMatch = rawArg.match(/@?(?:\.antigravity\/specs\/)?(spec-[\w.-]+\.md)/i);
+    if (specMatch) {
+      const specFile = specMatch[1];
+      const restNote = rawArg
+        .replace(specMatch[0], '')
+        .trim()
+        .slice(0, 120);
+      return restNote
+        ? `应用设计规范 ${specFile} 并执行落地清单（补充：${restNote}）`
+        : `应用设计规范 ${specFile} 并执行落地清单`;
+    }
+    return `应用最新定稿设计规范并执行落地清单（补充：${rawArg.slice(0, 120)}）`;
   });
 
   return out;

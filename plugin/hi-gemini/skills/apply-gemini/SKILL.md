@@ -1,56 +1,56 @@
 ---
 name: apply-gemini
 description: >-
-  Read and execute the latest finalized design specification, Canvas prototype, and
-  visual assets harvested from Gemini Web by Hi Gemini into .antigravity/specs/latest-spec.md.
-  Automatically routes between SDD constitution initialization, L1-L4 tiered execution,
-  and lightweight non-SDD direct implementation.
+  Read and execute a finalized design specification harvested from Gemini Web by
+  Hi Gemini (.antigravity/specs/spec-<ts>.md or latest-spec.md) using its pre-parsed
+  HiGemini Handoff Index, lazy constitution loading, and zero-rewrite L3 archiving.
 ---
 
-# Apply Hi Gemini Design Spec (SDD 3-Way Router)
+# Apply Hi Gemini Design Spec (Index-First 3-Way Router)
 
-Execute the finalized specification harvested by **Hi Gemini** into `.antigravity/specs/latest-spec.md`.
+Execute the finalized specification harvested by **Hi Gemini**.
 
-## Pre-Flight (Always Run First)
+## Step 1: Lock Target Spec & Read Pre-Parsed Index (Zero Blind Search)
 
-1. Read `.antigravity/specs/latest-spec.md` using `read_file`. If missing, instruct the user to click **`回传反重力`** on the **Hi Gemini** Floating Pill toolbar in Gemini Web first.
-2. Check for any referenced visual assets under `.antigravity/specs/assets/` (`./assets/turn-*.png`, `./assets/turn-*.svg`, or `@.antigravity/specs/assets/...`). For every `.png`, `.jpg`, `.jpeg`, or `.webp` asset, call `read_file` on its full path inside the workspace so you inspect mockups/diagrams visually before editing code.
-3. Check the header of `latest-spec.md` for a linked Canvas prototype artifact (e.g. `.antigravity/specs/canvas-*.<ext>`). If present, read it alongside the spec.
+1. **Resolve Spec Path**: If the user passed `@.antigravity/specs/spec-<ts>.md` (or a specific spec path), read **that exact file** via `read_file`. Otherwise fall back to `.antigravity/specs/latest-spec.md`. If missing, tell the user to click **`回传反重力`** on the **Hi Gemini** Floating Pill first.
+2. **Parse `HiGemini Handoff Index`** (between `<!-- HIGEMINI_HANDOFF_INDEX_START -->` and `<!-- HIGEMINI_HANDOFF_INDEX_END -->`):
+   - **Artifacts**: Only call `read_file` on `Canvas` or `Images` paths that are actually listed (skip if `none`). For `.png`, `.jpg`, `.jpeg`, or `.webp` images, read them visually before editing UI code.
+   - **`Target-Files (Pre-Indexed)`**:
+     - For `[MODIFY]` entries, read targeted line ranges around the listed `anchors` (`symbol@L<line>`).
+     - For `[NEW]` entries, prepare to create them directly — **do NOT run workspace-wide `find` / `glob` / `grep`**.
+     - Only perform a narrow local search if the index is missing/empty or a listed line anchor has drifted.
 
 ---
 
-## Route Determination
+## Step 2: Lazy Constitution & 3-Way Routing
 
-Inspect the workspace and spec content, then enter **exactly one** route:
+Inspect `SDD-Snapshot` (and `.agents/sdd-manifest.json` if needed), then enter **exactly one** route:
 
 ### Route 1: SDD Constitution Initialization
-**Trigger**: The harvested spec contains finalized definitions for **both** `.agents/sdd-manifest.json` and `AGENTS.md` (Pass 2 dual-compilation output).
+**Trigger**: The spec contains finalized definitions for **both** `.agents/sdd-manifest.json` and `AGENTS.md` (Pass 2 dual-compilation output).
 
-1. **Enforce `AGENTS.md` Context Budget**: Verify `AGENTS.md` is strictly **≤ 30 lines** (trim bloat while keeping links, non-negotiable red lines, L1–L4 summary, and verify commands).
-2. **Materialize Scaffolds**: Create the pruned set of files listed in the spec's actionable checklist (e.g. `AGENTS.md`, `docs/*`, `specs/README.md`, `specs/_templates/*`, project-level `.agents/skills/*`, static purity guardrail test, and `.agents/sdd-manifest.json`). Do NOT create pruned/unneeded templates.
-3. **Validate Immediately (Never Leave Dead Rules)**:
-   - Run manifest validation against `.agents/sdd-manifest.json` (ensure valid JSON, `schemaVersion: "1.0"`, workspace-relative safe paths, zero `.env`/secret globs).
-   - Run the newly created static purity guardrail test and the project's verification commands listed in `executionWorkflow.verifyCommands`.
-4. Report created files, `AGENTS.md` line count, and verification pass/fail output.
+1. Keep `AGENTS.md` strictly **≤ 30 lines**.
+2. Create the pruned scaffold set listed in the spec (`AGENTS.md`, `docs/*`, `specs/README.md`, `specs/_templates/*`, `.agents/skills/*`, static purity guardrail test, and `.agents/sdd-manifest.json`).
+3. Validate `.agents/sdd-manifest.json`, the guardrail test, and `executionWorkflow.verifyCommands`, then report created files and `AGENTS.md` line count.
 
 ### Route 2: SDD Workspace L1–L4 Tiered Execution
-**Trigger**: Route 1 does not apply, **and** `.agents/sdd-manifest.json` already exists in the workspace root.
+**Trigger**: Route 1 does not apply, **and** `SDD-Snapshot` shows `initialized=true` (or `.agents/sdd-manifest.json` exists).
 
-1. Read `AGENTS.md` and `.agents/sdd-manifest.json` first.
-2. Classify the harvested spec into **L1–L4** (explicitly state the tier and reason):
-   - **L1 (Pure Bugfix / Tiny UX)**: Confirm root cause (`file:line`), apply **Regression-First** (write a test that fails before the fix and passes after), implement minimal diff, run `executionWorkflow.verifyCommands`, commit `fix(...)` only when requested.
-   - **L2 (Bugfix + Small Enhancement)**: Confirm boundaries/Non-Goals, keep changes cleanly separable into **Pass 1: `fix(...)`** and **Pass 2: `feat(...)`** commits (when committing), run regression + boundary tests and `verifyCommands`.
+1. Read `AGENTS.md` (≤ 30 lines) and explicitly state the tier (**L1 / L2 / L3 / L4**) and reason.
+2. **Token-Saving Lazy Loading**:
+   - **L1 (Pure Bugfix / Tiny UX)** or **L2 (Bugfix + Bounded Enhancement)** with NO `L4宪章` tag in `Target-Files`: rely directly on `SDD-Snapshot` and `Verify-Gates` from the index header — **skip reading `docs/constitution.md` and `docs/architecture.md`**.
+   - **L1**: Confirm root cause (`file:line`), apply **Regression-First** test, minimal diff, run `Verify-Gates`.
+   - **L2**: Confirm boundaries/Non-Goals, keep changes separable into `fix(...)` and `feat(...)` commits (when committing), run regression + boundary tests and `Verify-Gates`.
    - **L3 (Standard Feature)**:
-     - Archive `.antigravity/specs/spec-<ts>.md` into `specs/<NNN-feature-slug>/spec.md`.
-     - If a Canvas prototype artifact was harvested **and** `uiPrototype.carrier` includes `app-route`, mount/adapt it under `uiPrototype.routePattern` for visual sign-off before production wiring when applicable.
-     - Maintain `plan.md` & `tasks.md` and implement strictly following `executionWorkflow.layerOrder`, running `executionWorkflow.contractSyncCmd` (if configured) whenever contracts change, then run `executionWorkflow.verifyCommands`.
+     - **Single-File Zero-Rewrite Archive**: Copy `Source-Spec` verbatim (e.g. `cp`) into `specs/<NNN-feature-slug>/spec.md`. Do NOT retype the whole spec in context; only split out `plan.md` / `tasks.md` for multi-week / multi-PR features when explicitly requested.
+     - Implement strictly in `layerOrder` from `SDD-Snapshot`, run `Verify-Gates` (and `contractSyncCmd` if contracts changed), and update the milestone row in `specs/README.md`.
    - **L4 (Architecture / Pure Core / Constitution / Design System)**:
-     - **Constitution & Guardrails First**: Update `docs/*`, sync `.agents/sdd-manifest.json`, and update static purity/guardrail tests **before** modifying business-layer code, then run `verifyCommands`.
-3. Report the chosen tier, affected files, contract/manifest checks, and verification results.
+     - **Constitution & Guardrails First**: Read full `docs/*`, update `docs/*`, `AGENTS.md`, `.agents/sdd-manifest.json`, and guardrail tests **before** modifying business-layer code, then run `Verify-Gates`.
+3. Report the chosen tier, affected files, archive path (if L3), and verification results.
 
 ### Route 3: Standard Non-SDD Workspace
-**Trigger**: No `.agents/sdd-manifest.json` exists in the workspace **and** the spec is not a constitution initialization output.
+**Trigger**: No `.agents/sdd-manifest.json` exists and the spec is not a constitution initialization output.
 
-1. Keep the lightweight behavior unchanged: locate the target source files mentioned in the spec's actionable checklist (`【开发落地清单】`) and implement the changes directly following existing repository conventions.
+1. Follow `Target-Files` directly to implement the spec's actionable checklist using repository conventions.
 2. Do NOT force-create `AGENTS.md`, `specs/`, or `.agents/sdd-manifest.json`.
-3. Verify changes with the project's relevant tests/checks and summarize what was implemented plus any open questions.
+3. Run the repository's relevant tests/checks and summarize the changes.

@@ -38,7 +38,8 @@
       "tools/gemini-bridge/src/context-sanitizer.mjs",
       "tools/gemini-bridge/src/transcript-parser.mjs",
       "tools/gemini-bridge/src/sdd-manifest-schema.mjs",
-      "tools/gemini-bridge/src/repo-inspector.mjs"
+      "tools/gemini-bridge/src/repo-inspector.mjs",
+      "tools/gemini-bridge/src/handoff-indexer.mjs"
     ],
     "contracts": [
       "plugin/hi-gemini/**",

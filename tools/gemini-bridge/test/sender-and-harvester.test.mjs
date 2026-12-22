@@ -196,15 +196,17 @@ test('writeHarvestArtifacts writes assets, timestamped spec, and latest-spec.md'
     assert.equal(saved.specFilename, 'spec-20261219-102030.md');
     assert.ok(fs.existsSync(saved.specPath));
     assert.ok(fs.existsSync(saved.latestSpecPath));
-    assert.equal(fs.readFileSync(saved.specPath, 'utf8'), fs.readFileSync(saved.latestSpecPath, 'utf8'));
+    const savedSpecText = fs.readFileSync(saved.specPath, 'utf8');
+    assert.equal(savedSpecText, fs.readFileSync(saved.latestSpecPath, 'utf8'));
+    assert.ok(savedSpecText.includes('<!-- HIGEMINI_HANDOFF_INDEX_START -->'), 'Harvested spec must include Handoff Index header');
+    assert.ok(savedSpecText.includes('- **Source-Spec**: `.antigravity/specs/spec-20261219-102030.md`'));
+    assert.ok(savedSpecText.includes('Images: `.antigravity/specs/assets/turn-100-1.png`, `.antigravity/specs/assets/turn-100-2.png`'));
     assert.ok(fs.existsSync(path.join(tmpDir, 'assets', 'turn-100-1.png')));
     assert.ok(fs.existsSync(path.join(tmpDir, 'assets', 'turn-100-2.svg')));
     assert.ok(fs.existsSync(path.join(tmpDir, 'assets', 'turn-100-2.png')));
 
     const cmd = formatHandoffCommand(PROMPTS, saved.specRelPath, saved.assetRelPaths);
-    assert.ok(cmd.includes('@.antigravity/specs/spec-20261219-102030.md'));
-    assert.ok(cmd.includes('@.antigravity/specs/assets/turn-100-1.png'));
-    assert.ok(cmd.includes('@.antigravity/specs/assets/turn-100-2.png'));
+    assert.equal(cmd, '/apply-gemini @.antigravity/specs/spec-20261219-102030.md');
 
     const withCanvas = writeHarvestArtifacts(
       tmpDir,
@@ -217,11 +219,12 @@ test('writeHarvestArtifacts writes assets, timestamped spec, and latest-spec.md'
     assert.ok(fs.existsSync(withCanvas.canvasPath));
     assert.ok(fs.existsSync(path.join(tmpDir, 'latest-canvas.html')));
     const specWithCanvas = fs.readFileSync(withCanvas.specPath, 'utf8');
+    assert.ok(specWithCanvas.includes('Canvas: `.antigravity/specs/canvas-20261219-134000.html`'), 'Handoff Index must list Canvas artifact');
     assert.ok(specWithCanvas.includes('关联 Canvas 原型产物'), 'Spec must note linked Canvas artifact in header');
     assert.ok(specWithCanvas.includes('.antigravity/specs/canvas-20261219-134000.html'));
     assert.equal(fs.readFileSync(withCanvas.latestSpecPath, 'utf8'), specWithCanvas);
     const cmdCanvas = formatHandoffCommand(PROMPTS, withCanvas.specRelPath, [], withCanvas.canvasRelPath);
-    assert.ok(cmdCanvas.includes('@.antigravity/specs/canvas-20261219-134000.html'));
+    assert.equal(cmdCanvas, '/apply-gemini @.antigravity/specs/spec-20261219-134000.md');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

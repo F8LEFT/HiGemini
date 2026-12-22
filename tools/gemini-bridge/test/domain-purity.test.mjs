@@ -15,6 +15,7 @@ const PURE_CORE_FILES = [
   'src/transcript-parser.mjs',
   'src/sdd-manifest-schema.mjs',
   'src/repo-inspector.mjs',
+  'src/handoff-indexer.mjs',
 ];
 
 const FORBIDDEN_CORE_IMPORTS = [
@@ -201,4 +202,28 @@ test('version declarations stay aligned across plugin shell, bridge runtime, MCP
 
   const readme = fs.readFileSync(path.join(repoRoot, 'README.md'), 'utf8');
   assert.ok(readme.includes(`version-${expected}-`), `README.md badge missing version-${expected}-`);
+});
+
+test('completed milestones >= 002 in specs/README.md have matching specs/<NNN-*>/spec.md archives', () => {
+  const specsDir = path.join(repoRoot, 'specs');
+  const readme = fs.readFileSync(path.join(specsDir, 'README.md'), 'utf8');
+  const entries = fs.readdirSync(specsDir, { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
+
+  const missing = [];
+  for (const line of readme.split(/\r?\n/)) {
+    const m = line.match(/^\|\s*\*\*(\d{3})\*\*\s*\|[^|]+\|[^|]+\|\s*([^|]+)\|/);
+    if (!m) continue;
+    const id = m[1];
+    const status = m[2];
+    if (Number(id) < 2 || !status.includes('已完成')) continue;
+    const matchingDir = entries.find((name) => name.startsWith(`${id}-`));
+    const specFile = matchingDir ? path.join(specsDir, matchingDir, 'spec.md') : '';
+    if (!matchingDir || !fs.existsSync(specFile)) {
+      missing.push(`${id} (expected specs/${id}-<slug>/spec.md)`);
+    }
+  }
+
+  assert.deepEqual(missing, [], `Missing L3 spec archive(s): ${missing.join(', ')}`);
 });

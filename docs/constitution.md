@@ -21,7 +21,7 @@
 ## 第二条：分层纯净度与页内 Trusted Types 安全铁律（Pure Core & Trusted Types Safety）
 
 1. **L1 纯净核心域零外部副作用**
-   - `tools/gemini-bridge/src/` 下的 `context-sanitizer.mjs`、`transcript-parser.mjs`、`sdd-manifest-schema.mjs` 与 `repo-inspector.mjs` 属于 L1 纯净核心域，仅可依赖 Node.js 标准库，严禁导入 `playwright-core`、DOM 全局对象或 `session-store.mjs` 等运行态模块，由 `test/domain-purity.test.mjs` 静态守卫强制拦截。
+   - `tools/gemini-bridge/src/` 下的 `context-sanitizer.mjs`、`transcript-parser.mjs`、`sdd-manifest-schema.mjs`、`repo-inspector.mjs` 与 `handoff-indexer.mjs` 属于 L1 纯净核心域，仅可依赖 Node.js 标准库，严禁导入 `playwright-core`、DOM 全局对象或 `session-store.mjs` 等运行态模块，由 `test/domain-purity.test.mjs` 静态守卫强制拦截。
 2. **Gemini 页内 HUD 严守 Trusted Types CSP**
    - `tools/gemini-bridge/hud/hud.js` 运行于 Gemini Web 严格 CSP 环境中，严禁使用 `innerHTML`、`outerHTML`、`insertAdjacentHTML` 或 `DOMParser`（统一使用 `document.createElement` / `textContent` 构建节点），同样由 `test/domain-purity.test.mjs` 静态扫描强制拦截。
 3. **功能性防遮挡 HUD 边界（免除重型视觉设计系统）**

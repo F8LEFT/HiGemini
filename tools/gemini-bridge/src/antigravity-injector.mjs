@@ -16,7 +16,7 @@ export function formatHandoffCommand(promptsConfig, specRelPath, assetRelPaths =
 
   const template =
     promptsConfig?.handoffCommandTemplate ||
-    '请结合最新定稿的设计规范 @{{SPEC_PATH}}{{ASSETS_CLAUSE}} ，严格按照其中的【开发落地清单】直接定位代码文件并完成修改。';
+    '/apply-gemini @{{SPEC_PATH}}';
 
   return template
     .replace(/\{\{SPEC_PATH\}\}/g, specRelPath)
@@ -65,6 +65,7 @@ export async function deliverHandoff(harvestResult, runtime, config, selectors, 
     harvestResult.canvasRelPath || ''
   );
   const imgCount = harvestResult.imageCount ?? (harvestResult.assetRelPaths?.length || 0);
+  const specLabel = harvestResult.specFilename || (harvestResult.specRelPath ? harvestResult.specRelPath.split('/').pop() : 'latest-spec.md');
   const canvasNote = harvestResult.canvasRelPath ? ' 及 Canvas 产物' : '';
 
   if (runtime?.mode === 'A' && runtime?.antigravityPage) {
@@ -77,7 +78,7 @@ export async function deliverHandoff(harvestResult, runtime, config, selectors, 
       return {
         deliveredVia: 'mode_a_cdp',
         command,
-        message: `✅ 已无损提取 ${imgCount} 张原图、完整规范${canvasNote}！指令已预填至左侧 Antigravity 输入框，确认后按回车执行。`,
+        message: `✅ 已提取 ${specLabel}（${imgCount} 张原图${canvasNote}）！口令已预填至左侧 Antigravity 输入框，确认后按回车执行。`,
       };
     }
   }
@@ -85,14 +86,14 @@ export async function deliverHandoff(harvestResult, runtime, config, selectors, 
   const copied = await writeClipboardText(command);
   await sendDesktopNotification(
     'Hi Gemini 已回传',
-    `已提取 ${imgCount} 张原图、规范${canvasNote}，指令已${copied ? '复制至剪贴板' : '生成'}`
+    `已提取 ${specLabel}（${imgCount} 张原图${canvasNote}），口令已${copied ? '复制至剪贴板' : '生成'}`
   );
 
   return {
     deliveredVia: copied ? 'mode_b_clipboard' : 'manual_only',
     command,
     message: copied
-      ? `✅ 已无损提取 ${imgCount} 张原图、完整规范${canvasNote}！指令已复制，点击左屏粘贴回车（或输入 /apply-gemini）`
-      : `✅ 已无损提取 ${imgCount} 张原图、完整规范${canvasNote}！请在左屏输入 /apply-gemini 执行。`,
+      ? `✅ 已提取 ${specLabel}（${imgCount} 张原图${canvasNote}）！口令已复制，点击左屏粘贴回车执行。`
+      : `✅ 已提取 ${specLabel}（${imgCount} 张原图${canvasNote}）！请在左屏输入 ${command} 执行。`,
   };
 }

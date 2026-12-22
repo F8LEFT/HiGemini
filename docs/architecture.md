@@ -45,7 +45,8 @@
 |  ├── src/context-sanitizer.mjs    : 零宽字符/本地协议洗白、祈使句折叠、端口/PID 中性化|
 |  ├── src/transcript-parser.mjs    : JSONL 逆向解析、6类语义打标、短代码块豁免截断     |
 |  ├── src/sdd-manifest-schema.mjs  : .agents/sdd-manifest.json 沙箱校验与风险路径分类  |
-|  └── src/repo-inspector.mjs       : 零额度工作区拓扑嗅探与宪章初始化上下文打包        |
+|  ├── src/repo-inspector.mjs       : 零额度工作区拓扑嗅探与宪章初始化上下文打包        |
+|  └── src/handoff-indexer.mjs      : 收割文档交接索引构建、目标文件与符号行号预定位    |
 +---------------------------------------------------------------------------------------+
 ```
 

@@ -18,16 +18,14 @@ If the change modifies CDP host boundaries, L1 pure-core boundaries, session iso
 
 ## L3 Execution Steps
 
-1. **Initialize Spec Directory**:
-   Create `specs/<NNN-feature-slug>/` from `specs/_templates/{spec,plan,tasks}.md`.
-2. **Approve `spec.md`**:
-   Freeze Goal, explicit **Non-Goals**, functional flow, and Host Safety / Trusted Types / Gateway checks with the user before coding.
-3. **Freeze `plan.md` & `tasks.md`**:
-   Map exact files across layers and define checkable tasks with Git Checkpoints.
-4. **Implement in Dependency Order**:
+1. **Archive Single-File Spec (Zero-Rewrite)**:
+   Copy the harvested spec verbatim into `specs/<NNN-feature-slug>/spec.md`. (Only create `plan.md` & `tasks.md` from `specs/_templates/` for multi-week / multi-PR features when explicitly requested.)
+2. **Confirm Boundaries & Non-Goals**:
+   Ensure Goal, explicit **Non-Goals**, and Host Safety / Trusted Types / Gateway checks are clear before coding.
+3. **Implement in Dependency Order**:
    - `pure-core` (`context-sanitizer`, `transcript-parser`, `sdd-manifest-schema`, `repo-inspector`) + unit tests
    - `state-and-daemon` (`session-store`, `clipboard-helper`, `index`, `mode-resolver`, `gemini-sender`, harvester/injector) + integration tests
    - `hud-and-mcp-app` (`hud/*` without `innerHTML`/`DOMParser`, MCP App views + `npm --prefix tools/gemini-bridge run build:mcp-app`)
    - `plugin-sync-and-tests` (`plugin/hi-gemini/*` + `npm --prefix tools/gemini-bridge run install:plugin`)
-5. **Close the Loop**:
+4. **Close the Loop**:
    Run `npm --prefix tools/gemini-bridge test`, `npm --prefix tools/gemini-bridge run check`, and `./scripts/doctor.sh`; update the milestone table in [specs/README.md](../../../specs/README.md).
