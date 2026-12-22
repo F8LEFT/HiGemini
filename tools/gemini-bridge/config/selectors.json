@@ -44,13 +44,25 @@
     "attachmentPreview": [
       "uploader-file-preview",
       "file-preview",
+      ".new-file-preview-container",
       ".file-preview-container",
       ".attachment-preview",
+      "[data-test-id='uploaded-file']",
       "[data-test-id*='attachment']",
       ".image-preview img",
       "img[src^='blob:']",
       "img[src^='data:']",
       "rich-textarea img"
+    ],
+    "attachmentError": [
+      "uploader-file-preview .error",
+      "uploader-file-preview [aria-label*='Retry' i]",
+      "uploader-file-preview [aria-label*='重试']",
+      "uploader-file-preview mat-icon[fonticon='error']",
+      "uploader-file-preview mat-icon[fonticon='refresh']",
+      ".new-file-preview-container .error",
+      ".file-preview-container .error",
+      ".attachment-error"
     ],
     "attachmentLoading": [
       "mat-progress-spinner",
@@ -140,7 +152,12 @@
       "button:has-text('Upload files')",
       "button:has-text('上传文件')",
       "[role='menuitem']:has-text('Upload files')",
-      "[role='menuitem']:has-text('上传文件')"
+      "[role='menuitem']:has-text('上传文件')",
+      "images-files-uploader button:not(.hidden-local-file-image-selector-button)",
+      "[data-test-id='uploader-images-files-button-advanced'] button:not(.hidden-local-file-image-selector-button)",
+      "[data-test-id='local-images-files-uploader-button']",
+      "[role='menuitem']:has-text('Files')",
+      "[role='menuitem']:has-text('文件')"
     ],
     "moreToolsMenuItem": [
       "gem-menu-item[role='menuitem']:has-text('More tools')",

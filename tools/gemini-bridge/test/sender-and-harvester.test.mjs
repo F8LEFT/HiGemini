@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, classifyGeminiNetworkUrl, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -1307,7 +1307,17 @@ test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforc
     const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
     const config = {
       modeB: { appUrl: 'https://gemini.google.com/app' },
-      sender: { contextAsFileThreshold: 0, navigationTimeoutMs: 2000, imageUploadTimeoutMs: 2000, newUrlCaptureTimeoutMs: 2000 },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 2000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 0,
+        minNetworkObserveMs: 0,
+        preSendPauseMs: 0,
+        networkPostSendWatchMs: 0,
+        fallbackInterChannelDelayMs: 0,
+      },
       transcript: { minTurns: 0, maxTurns: 10 },
     };
 
@@ -1371,6 +1381,567 @@ test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforc
       ),
       /单次最多附带 10 个附件/
     );
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('classifyGeminiNetworkUrl identifies upload endpoints, StreamGenerate, and ignores unrelated requests', () => {
+  assert.equal(classifyGeminiNetworkUrl('https://push.clients6.google.com/upload/', 'POST'), 'upload');
+  assert.equal(classifyGeminiNetworkUrl('https://content-push.googleapis.com/upload?upload_id=secret', 'PUT'), 'upload');
+  assert.equal(classifyGeminiNetworkUrl('https://gemini.google.com/_/BardChatUi/upload?authuser=0', 'POST'), 'upload');
+  assert.equal(classifyGeminiNetworkUrl('https://push.clients6.google.com/upload/', 'GET'), null);
+  assert.equal(
+    classifyGeminiNetworkUrl('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/ProcessFile?f.sid=1', 'POST'),
+    'upload'
+  );
+  assert.equal(
+    classifyGeminiNetworkUrl('https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?bl=boq', 'POST'),
+    'stream_generate'
+  );
+  assert.equal(
+    classifyGeminiNetworkUrl('https://geminiweb-pa.clients6.google.com/v1/processSession?alt=protojson', 'POST'),
+    'stream_generate'
+  );
+  assert.equal(
+    classifyGeminiNetworkUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=abc', 'POST'),
+    null
+  );
+  assert.equal(classifyGeminiNetworkUrl('https://gemini.google.com/app', 'GET'), null);
+});
+
+test('countAttachments deduplicates nested preview elements and tracks attachmentError selectors', () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(selectors.gemini.attachmentPreview.includes('.new-file-preview-container'));
+  assert.ok(selectors.gemini.attachmentPreview.includes("[data-test-id='uploaded-file']"));
+  assert.ok(Array.isArray(selectors.gemini.attachmentError) && selectors.gemini.attachmentError.length > 0);
+  assert.ok(selectors.gemini.uploadFilesMenuItem.includes('images-files-uploader button:not(.hidden-local-file-image-selector-button)'));
+
+  const senderSrc = fs.readFileSync(path.resolve(__dirname, '../src/gemini-sender.mjs'), 'utf8');
+  const start = senderSrc.indexOf('async function countAttachments');
+  const end = senderSrc.indexOf('async function waitForAttachmentsSettled');
+  assert.ok(start >= 0 && end > start);
+  const fnBody = senderSrc.slice(start, end);
+  assert.ok(fnBody.includes('attachmentError'));
+  assert.ok(fnBody.includes('topLevelPreviews'));
+  assert.ok(fnBody.includes('hasMatchedAncestor'));
+  assert.equal(fnBody.includes('document.querySelectorAll'), false);
+});
+
+test('sendToGemini uses native filechooser single batch, triple stability gate, trusted send, and writes sanitized last_send_network.json', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fc-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fc-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const csvPath = path.join(tmpWs, 'q4-stats.csv');
+    const pngPath = path.join(tmpWs, 'chart.png');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+    fs.writeFileSync(pngPath, Buffer.from([137, 80, 78, 71]));
+
+    const transcriptPath = path.join(tmpWs, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>导出报告</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', response: '已生成 q4-stats.csv' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const events = [];
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    const fileChooserCalls = [];
+    let menuOpen = false;
+    let previewCount = 0;
+    let uploadFinished = false;
+    let sendSawUploadFinished = false;
+    let untrustedClickCalled = false;
+    let syntheticInputEventDispatched = false;
+    let streamReq = null;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel === "button[aria-label*='Upload & tools']") return 1;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return 1;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel === "button[aria-label*='Upload & tools']") return true;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return true;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        events.push(`click:${sel}`);
+        if (sel === "button[aria-label*='Upload & tools']") {
+          menuOpen = true;
+        } else if (sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') {
+          menuOpen = false;
+        } else if (sel === 'button.send-button') {
+          sendSawUploadFinished = uploadFinished;
+          streamReq = {
+            url: () => 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?token=SECRET_STREAM',
+            method: () => 'POST',
+            failure: () => null,
+          };
+          emit('request', streamReq);
+        }
+      },
+      async evaluate(fn) {
+        const fakeEl = {
+          disabled: false,
+          getAttribute: () => 'false',
+          focus: () => {},
+          click: () => { untrustedClickCalled = true; },
+          dispatchEvent: () => { syntheticInputEventDispatched = true; },
+        };
+        return fn(fakeEl);
+      },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatTripleGate',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async waitForEvent(eventName) {
+        assert.equal(eventName, 'filechooser');
+        return {
+          async setFiles(files) {
+            fileChooserCalls.push(files);
+            // Simulate DOM preview appearing IMMEDIATELY before Scotty upload POST finishes (post-spinner race)
+            previewCount += files.length;
+            const uploadReq = {
+              url: () => 'https://push.clients6.google.com/upload/?upload_id=SECRET_UPLOAD_ID&authuser=0',
+              method: () => 'POST',
+              failure: () => null,
+            };
+            emit('request', uploadReq);
+            setTimeout(() => {
+              emit('response', { request: () => uploadReq, status: () => 200 });
+              uploadFinished = true;
+              emit('requestfinished', uploadReq);
+            }, 80);
+          },
+        };
+      },
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async (method, params) => {
+            events.push(`cdp:${method}:${params?.text?.length || 0}`);
+          },
+          detach: async () => {},
+        }),
+      }),
+      keyboard: {
+        insertText: async (text) => { events.push(`kbd:insert:${text.length}`); },
+        press: async (key) => { events.push(`key:${key}`); },
+      },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async () => ({ previewCount, loadingCount: 0, errorCount: 0, scoped: true }),
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 4000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 20,
+        minNetworkObserveMs: 120,
+        preSendPauseMs: 20,
+        networkPostSendWatchMs: 5000,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const res = await sendToGemini(
+      page,
+      {
+        intentModeId: 'none',
+        userInput: '验证三重稳态门禁与原生上传',
+        turns: 1,
+        workspaceAttachmentPaths: ['q4-stats.csv', 'chart.png'],
+      },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: { conversationId: 'conv-fc-test', transcriptPath },
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.uploadChannel, 'filechooser');
+    assert.equal(fileChooserCalls.length, 1, 'All attachments must be injected in ONE single filechooser batch');
+    assert.equal(fileChooserCalls[0].length, 3);
+    assert.ok(fileChooserCalls[0].some((f) => path.basename(f).startsWith('recent-dev-notes-')));
+    assert.ok(fileChooserCalls[0].some((f) => f.endsWith('q4-stats.csv')));
+    assert.ok(fileChooserCalls[0].some((f) => f.endsWith('chart.png')));
+    assert.equal(sendSawUploadFinished, true, 'Send button must NOT be clicked until upload requestfinished');
+    assert.equal(untrustedClickCalled, false, 'Must NEVER fall back to untrusted el.click()');
+    assert.equal(syntheticInputEventDispatched, false, 'Must NOT dispatch synthetic input/change events');
+
+    const selectAllIdx = events.findIndex((e) => e === 'key:Meta+A' || e === 'key:Control+A');
+    const backspaceIdx = events.findIndex((e) => e === 'key:Backspace');
+    const insertIdx = events.findIndex((e) => e.startsWith('cdp:Input.insertText:'));
+    assert.ok(selectAllIdx >= 0 && backspaceIdx > selectAllIdx && insertIdx > backspaceIdx, 'Must clear residual text before Input.insertText');
+
+    assert.equal(fs.existsSync(path.join(tmpWs, '.antigravity')), false, 'Must NOT create workspace .antigravity/');
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    assert.ok(fs.existsSync(lastSendNetworkPath));
+
+    // Complete the StreamGenerate lifecycle -> should persist status 200 and detach all listeners
+    assert.ok(streamReq);
+    emit('response', { request: () => streamReq, status: () => 200 });
+    emit('requestfinished', streamReq);
+
+    const netDiag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(netDiag.status, 'stream_finished');
+    assert.equal(netDiag.milestones.pendingUploadsAtSendClick, 0);
+    assert.equal(netDiag.uploads.length, 1);
+    assert.equal(netDiag.uploads[0].status, 200);
+    assert.equal(netDiag.uploads[0].url, 'https://push.clients6.google.com/upload/');
+    assert.equal(JSON.stringify(netDiag).includes('SECRET_UPLOAD_ID'), false, 'Must strip upload query secrets');
+    assert.equal(JSON.stringify(netDiag).includes('SECRET_STREAM'), false, 'Must strip stream query secrets');
+    assert.equal(netDiag.streamGenerates.length, 1);
+    assert.equal(netDiag.streamGenerates[0].status, 200);
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('sendToGemini fails fast on upload network error without clicking send and detaches listeners', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fail-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-fail-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const csvPath = path.join(tmpWs, 'broken.csv');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let menuOpen = false;
+    let sendClicked = false;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel === "button[aria-label*='Upload & tools']") return 1;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return 1;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel === "button[aria-label*='Upload & tools']") return true;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return true;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        if (sel === "button[aria-label*='Upload & tools']") menuOpen = true;
+        else if (sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') menuOpen = false;
+        else if (sel === 'button.send-button') sendClicked = true;
+      },
+      async evaluate() { return false; },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatUploadFail',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async waitForEvent() {
+        return {
+          async setFiles() {
+            const req = {
+              url: () => 'https://push.clients6.google.com/upload/?id=secret',
+              method: () => 'POST',
+              failure: () => ({ errorText: 'net::ERR_FAILED' }),
+            };
+            emit('request', req);
+            emit('response', { request: () => req, status: () => 500 });
+            emit('requestfinished', req);
+          },
+        };
+      },
+      context: () => ({ newCDPSession: async () => ({ send: async () => {}, detach: async () => {} }) }),
+      keyboard: { insertText: async () => {}, press: async () => {} },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async () => ({ previewCount: 1, loadingCount: 0, errorCount: 0, scoped: true }),
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 2000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 0,
+        minNetworkObserveMs: 0,
+        preSendPauseMs: 0,
+        networkPostSendWatchMs: 0,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    await assert.rejects(
+      () => sendToGemini(
+        page,
+        { intentModeId: 'none', userInput: '测试上传失败中止', turns: 0, workspaceAttachmentPaths: ['broken.csv'] },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          sddManifest: null,
+        }
+      ),
+      /附件上传网络请求失败/
+    );
+
+    assert.equal(sendClicked, false, 'Must abort without clicking send on upload failure');
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    const netDiag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(netDiag.status, 'failed');
+    assert.equal(netDiag.diagnosis, 'upload_failed');
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('sendToGemini holds gate across Scotty HTTP 308 resume chunks, waits for ProcessFile 200, and tracks overlapping processSession calls', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-308-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-308-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const csvPath = path.join(tmpWs, 'large-report.csv');
+    fs.writeFileSync(csvPath, 'col1,col2\n1,2\n', 'utf8');
+
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: new Set().size };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let menuOpen = false;
+    let previewCount = 0;
+    let chunk2Done = false;
+    let processFileDone = false;
+    let sendSawFinal200AndProcessFile = false;
+    let ps1 = null;
+    let ps2 = null;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel === "button[aria-label*='Upload & tools']") return 1;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return 1;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel === "button[aria-label*='Upload & tools']") return true;
+        if (menuOpen && sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') return true;
+        if (sel.includes('contenteditable') || sel === 'button.send-button') return true;
+        return false;
+      },
+      async click() {
+        if (sel === "button[aria-label*='Upload & tools']") {
+          menuOpen = true;
+        } else if (sel === 'images-files-uploader button:not(.hidden-local-file-image-selector-button)') {
+          menuOpen = false;
+        } else if (sel === 'button.send-button') {
+          sendSawFinal200AndProcessFile = chunk2Done && processFileDone;
+          ps1 = {
+            url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?alt=protojson',
+            method: () => 'POST',
+            failure: () => null,
+          };
+          ps2 = {
+            url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?alt=protojson',
+            method: () => 'POST',
+            failure: () => null,
+          };
+          emit('request', ps1);
+          emit('request', ps2);
+        }
+      },
+      async evaluate() { return false; },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatScotty308',
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async waitForEvent() {
+        return {
+          async setFiles(files) {
+            previewCount += files.length;
+            // Chunk 1 finishes immediately with HTTP 308 Resume Incomplete
+            const chunk1 = {
+              url: () => 'https://push.clients6.google.com/upload/?upload_id=chunked',
+              method: () => 'POST',
+              failure: () => null,
+            };
+            emit('request', chunk1);
+            emit('response', { request: () => chunk1, status: () => 308 });
+            emit('requestfinished', chunk1);
+
+            // Chunk 2 finalizes 80ms later with HTTP 200
+            setTimeout(() => {
+              const chunk2 = {
+                url: () => 'https://push.clients6.google.com/upload/?upload_id=chunked',
+                method: () => 'POST',
+                failure: () => null,
+              };
+              emit('request', chunk2);
+              emit('response', { request: () => chunk2, status: () => 200 });
+              chunk2Done = true;
+              emit('requestfinished', chunk2);
+
+              // ProcessFile starts 10ms later and finishes 50ms later with HTTP 200
+              setTimeout(() => {
+                const pfReq = {
+                  url: () => 'https://gemini.google.com/_/BardChatUi/data/assistant.lamda.BardFrontendService/ProcessFile?f.sid=SECRET',
+                  method: () => 'POST',
+                  failure: () => null,
+                };
+                emit('request', pfReq);
+                setTimeout(() => {
+                  emit('response', { request: () => pfReq, status: () => 200 });
+                  processFileDone = true;
+                  emit('requestfinished', pfReq);
+                }, 50);
+              }, 10);
+            }, 80);
+          },
+        };
+      },
+      context: () => ({ newCDPSession: async () => ({ send: async () => {}, detach: async () => {} }) }),
+      keyboard: { insertText: async () => {}, press: async () => {} },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async () => ({ previewCount, loadingCount: 0, errorCount: 0, scoped: true }),
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: {
+        contextAsFileThreshold: 0,
+        navigationTimeoutMs: 2000,
+        imageUploadTimeoutMs: 4000,
+        newUrlCaptureTimeoutMs: 2000,
+        uploadSettleBufferMs: 40,
+        minNetworkObserveMs: 120,
+        preSendPauseMs: 10,
+        networkPostSendWatchMs: 5000,
+      },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const res = await sendToGemini(
+      page,
+      { intentModeId: 'none', userInput: '验证 308 分片门禁与 ProcessFile', turns: 0, workspaceAttachmentPaths: ['large-report.csv'] },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: null,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        sddManifest: null,
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(sendSawFinal200AndProcessFile, true, 'Must NOT send during HTTP 308 gap or while ProcessFile is pending');
+
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    // While ps1 & ps2 are open, last_send_network.json already records them
+    const midDiag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(midDiag.status, 'sent_watching_stream');
+    assert.equal(midDiag.streamGenerates.length, 2);
+
+    // Finishing ps1 alone must NOT detach listeners while ps2 is still active
+    emit('response', { request: () => ps1, status: () => 200 });
+    emit('requestfinished', ps1);
+    assert.equal(listenerCounts.request, 1, 'Must keep listening while second processSession is active');
+
+    const afterPs1Diag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(afterPs1Diag.status, 'sent_watching_stream');
+
+    // Finishing ps2 completes watch and detaches all listeners
+    emit('response', { request: () => ps2, status: () => 200 });
+    emit('requestfinished', ps2);
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+
+    const finalDiag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(finalDiag.status, 'stream_finished');
+    assert.equal(finalDiag.milestones.pendingUploadsAtSendClick, 0);
+    assert.equal(finalDiag.uploads.length, 3);
+    assert.deepEqual(finalDiag.uploads.map((u) => u.status), [308, 200, 200]);
+    assert.ok(finalDiag.uploads[2].url.endsWith('/ProcessFile'));
+    assert.equal(JSON.stringify(finalDiag).includes('SECRET'), false);
+    assert.equal(finalDiag.streamGenerates.length, 2);
   } finally {
     if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
     else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;

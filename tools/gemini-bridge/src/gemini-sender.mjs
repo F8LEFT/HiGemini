@@ -10,6 +10,7 @@ import {
   setGlobalSessionBinding,
   setSessionBinding,
   writeSendDebugSnapshot,
+  writeSendNetworkSnapshot,
 } from './session-store.mjs';
 import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } from './transcript-parser.mjs';
 import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
@@ -276,6 +277,326 @@ export async function findFirstVisibleLocator(page, selectors = [], timeoutMs = 
   return null;
 }
 
+const activePageMonitors = new WeakMap();
+
+export function classifyGeminiNetworkUrl(url, method = 'GET') {
+  const rawUrl = String(url || '');
+  if (!rawUrl) return null;
+  if (
+    /StreamGenerate/i.test(rawUrl)
+    || /^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+\/processSession(?:\b|\?|$)/i.test(rawUrl)
+  ) {
+    return 'stream_generate';
+  }
+  const upperMethod = String(method || 'GET').toUpperCase();
+  if (upperMethod === 'POST' || upperMethod === 'PUT') {
+    if (
+      /^https:\/\/(?:push\.clients6\.google\.com|content-push\.googleapis\.com)\//i.test(rawUrl)
+      || /^https:\/\/[^/]*google(?:apis)?\.com\/.*(?:\/_\/upload\b|\/upload(?:\/|\?|$)|\/ProcessFile(?:\b|\?|$))/i.test(rawUrl)
+    ) {
+      return 'upload';
+    }
+  }
+  return null;
+}
+
+function sanitizeDiagnosticUrl(rawUrl) {
+  try {
+    const parsed = new URL(String(rawUrl || ''));
+    return `${parsed.origin}${parsed.pathname}`;
+  } catch {
+    return String(rawUrl || '').split('?')[0];
+  }
+}
+
+function isFailedNetworkEntry(entry) {
+  return Boolean(entry && (entry.state === 'failed' || (entry.status !== null && entry.status >= 400)));
+}
+
+function isFinalizedUploadEntry(entry) {
+  return Boolean(
+    entry
+    && entry.state === 'finished'
+    && (entry.status === null || (entry.status >= 200 && entry.status < 300))
+  );
+}
+
+function isIntermediateResumeEntry(entry) {
+  return Boolean(entry && entry.state === 'finished' && entry.status === 308);
+}
+
+/**
+ * Observes Gemini upload and StreamGenerate requests for a single send attempt and
+ * persists sanitized timing/status diagnostics to `~/.gemini/hi-gemini/last_send_network.json`.
+ */
+export function createSendNetworkMonitor(page, meta = {}) {
+  if (page && typeof page === 'object') {
+    const existing = activePageMonitors.get(page);
+    if (existing && typeof existing.dispose === 'function') {
+      existing.dispose();
+    }
+  }
+
+  const canObserve = Boolean(typeof page?.on === 'function' && typeof page?.off === 'function');
+  const startTimeMs = Date.now();
+  const entries = [];
+  const entryByRequest = new WeakMap();
+  const milestones = {};
+  let nextId = 1;
+  let disposed = false;
+  let watchTimer = null;
+  let postSendWatching = false;
+
+  const findOrIgnore = (req) => {
+    if (!req || typeof req !== 'object') return null;
+    return entryByRequest.get(req) || null;
+  };
+
+  const onRequest = (req) => {
+    if (disposed || !req) return;
+    const url = typeof req.url === 'function' ? req.url() : '';
+    const method = typeof req.method === 'function' ? req.method() : 'GET';
+    const kind = classifyGeminiNetworkUrl(url, method);
+    if (!kind) return;
+    const now = Date.now();
+    const record = {
+      id: nextId++,
+      kind,
+      method: String(method || 'GET').toUpperCase(),
+      url: sanitizeDiagnosticUrl(url),
+      startedAt: new Date(now).toISOString(),
+      startedOffsetMs: now - startTimeMs,
+      responseAt: null,
+      status: null,
+      finishedAt: null,
+      durationMs: null,
+      state: 'pending',
+      failureText: '',
+    };
+    entries.push(record);
+    entryByRequest.set(req, record);
+    if (postSendWatching && kind === 'stream_generate') {
+      persist('sent_watching_stream');
+    }
+  };
+
+  const onResponse = (res) => {
+    if (disposed || !res) return;
+    const req = typeof res.request === 'function' ? res.request() : null;
+    const record = findOrIgnore(req);
+    if (!record) return;
+    const now = Date.now();
+    record.responseAt = new Date(now).toISOString();
+    record.status = typeof res.status === 'function' ? res.status() : null;
+    if (record.state === 'pending') record.state = 'responded';
+    if (postSendWatching && record.kind === 'stream_generate') {
+      persist('sent_watching_stream');
+    }
+  };
+
+  const finishStreamWatchIfDone = () => {
+    if (!postSendWatching || disposed) return;
+    const streams = entries.filter((e) => e.kind === 'stream_generate');
+    if (streams.length === 0) return;
+    const hasActiveStream = streams.some((e) => e.state === 'pending' || e.state === 'responded');
+    if (hasActiveStream) {
+      persist('sent_watching_stream');
+      return;
+    }
+    const hasFailedStream = streams.some(isFailedNetworkEntry);
+    persist(hasFailedStream ? 'stream_failed' : 'stream_finished');
+    dispose();
+  };
+
+  const onRequestFinished = (req) => {
+    if (disposed || !req) return;
+    const record = findOrIgnore(req);
+    if (!record) return;
+    const now = Date.now();
+    record.finishedAt = new Date(now).toISOString();
+    record.durationMs = Math.max(0, now - (startTimeMs + record.startedOffsetMs));
+    record.state = record.status !== null && record.status >= 400 ? 'failed' : 'finished';
+    if (record.kind === 'stream_generate') finishStreamWatchIfDone();
+  };
+
+  const onRequestFailed = (req) => {
+    if (disposed || !req) return;
+    const record = findOrIgnore(req);
+    if (!record) return;
+    const now = Date.now();
+    record.finishedAt = new Date(now).toISOString();
+    record.durationMs = Math.max(0, now - (startTimeMs + record.startedOffsetMs));
+    record.state = 'failed';
+    try {
+      const failure = typeof req.failure === 'function' ? req.failure() : null;
+      record.failureText = failure?.errorText || '';
+    } catch {
+      record.failureText = '';
+    }
+    if (record.kind === 'stream_generate') finishStreamWatchIfDone();
+  };
+
+  if (canObserve) {
+    page.on('request', onRequest);
+    page.on('response', onResponse);
+    page.on('requestfinished', onRequestFinished);
+    page.on('requestfailed', onRequestFailed);
+  }
+
+  function getUploadState() {
+    const uploads = entries.filter((e) => e.kind === 'upload');
+    const failedEntries = uploads.filter(isFailedNetworkEntry);
+    let finishedCount = 0;
+    let intermediateCount = 0;
+    let activeCount = 0;
+    let lastFinalizedIdx = -1;
+    let lastIntermediateIdx = -1;
+
+    uploads.forEach((entry, idx) => {
+      if (isFinalizedUploadEntry(entry)) {
+        finishedCount += 1;
+        lastFinalizedIdx = idx;
+      } else if (isIntermediateResumeEntry(entry)) {
+        intermediateCount += 1;
+        lastIntermediateIdx = idx;
+      } else if (entry.state === 'pending' || entry.state === 'responded') {
+        activeCount += 1;
+      }
+    });
+
+    const hasUnfinalizedResume = lastIntermediateIdx > lastFinalizedIdx;
+    return {
+      canObserve,
+      totalCount: uploads.length,
+      activeCount,
+      finishedCount,
+      intermediateCount,
+      hasUnfinalizedResume,
+      failedCount: failedEntries.length,
+      failedEntries,
+    };
+  }
+
+  function markPhase(name, extra = {}) {
+    if (!name) return;
+    const now = Date.now();
+    milestones[name] = new Date(now).toISOString();
+    milestones[`${name}OffsetMs`] = now - startTimeMs;
+    if (extra && typeof extra === 'object') {
+      Object.assign(milestones, extra);
+    }
+  }
+
+  function computeDiagnosis(status, uploads, streamGenerates) {
+    if (typeof milestones.pendingUploadsAtSendClick === 'number' && milestones.pendingUploadsAtSendClick > 0) {
+      return 'upload_pending_at_send';
+    }
+    if (uploads.some(isFailedNetworkEntry)) {
+      return 'upload_failed';
+    }
+    if (streamGenerates.some(isFailedNetworkEntry)) {
+      return 'stream_failed';
+    }
+    if (
+      status === 'stream_finished'
+      && streamGenerates.length > 0
+      && streamGenerates.every((e) => e.state === 'finished' && e.status === 200)
+      && Math.max(...streamGenerates.map((e) => e.durationMs ?? 0)) < 3500
+    ) {
+      return 'fast_response_possible_gate';
+    }
+    if (status === 'timeout' && streamGenerates.some((e) => e.state === 'pending' || e.state === 'responded')) {
+      return 'stream_timeout_pending';
+    }
+    if (status === 'sent_watching_stream') {
+      return 'watching_stream';
+    }
+    return 'ok';
+  }
+
+  function buildSnapshot(status = 'preparing', extra = {}) {
+    const uploads = entries.filter((e) => e.kind === 'upload').map((e) => ({ ...e }));
+    const streamGenerates = entries.filter((e) => e.kind === 'stream_generate').map((e) => ({ ...e }));
+    const diagnosis = computeDiagnosis(status, uploads, streamGenerates);
+    return {
+      timestamp: new Date(startTimeMs).toISOString(),
+      updatedAt: new Date().toISOString(),
+      status,
+      diagnosis,
+      canObserve,
+      conversationId: meta.conversationId || '',
+      attachmentCount: Number.isFinite(meta.attachmentCount) ? meta.attachmentCount : 0,
+      milestones: { ...milestones },
+      uploads,
+      streamGenerates,
+      ...(extra && typeof extra === 'object' ? extra : {}),
+    };
+  }
+
+  function persist(status, extra = {}) {
+    const snapshot = buildSnapshot(status, extra);
+    writeSendNetworkSnapshot(meta.workspaceRoot, snapshot);
+    return snapshot;
+  }
+
+  function dispose() {
+    if (disposed) return;
+    disposed = true;
+    postSendWatching = false;
+    if (watchTimer) {
+      clearTimeout(watchTimer);
+      watchTimer = null;
+    }
+    if (canObserve) {
+      page.off('request', onRequest);
+      page.off('response', onResponse);
+      page.off('requestfinished', onRequestFinished);
+      page.off('requestfailed', onRequestFailed);
+    }
+    if (page && typeof page === 'object' && activePageMonitors.get(page) === monitor) {
+      activePageMonitors.delete(page);
+    }
+  }
+
+  function watchPostSendStream(maxWatchMs = 90000) {
+    if (!canObserve || !Number.isFinite(maxWatchMs) || maxWatchMs <= 0) {
+      persist('sent');
+      dispose();
+      return;
+    }
+    const existingStream = entries.filter((e) => e.kind === 'stream_generate').pop();
+    if (existingStream && (existingStream.state === 'finished' || existingStream.state === 'failed')) {
+      persist(isFailedNetworkEntry(existingStream) ? 'stream_failed' : 'stream_finished');
+      dispose();
+      return;
+    }
+    postSendWatching = true;
+    persist('sent_watching_stream');
+    watchTimer = setTimeout(() => {
+      if (disposed) return;
+      const closed = typeof page?.isClosed === 'function' ? page.isClosed() : false;
+      persist(closed ? 'page_closed' : 'timeout');
+      dispose();
+    }, maxWatchMs);
+    if (typeof watchTimer.unref === 'function') watchTimer.unref();
+  }
+
+  const monitor = {
+    canObserve,
+    getUploadState,
+    markPhase,
+    buildSnapshot,
+    persist,
+    watchPostSendStream,
+    dispose,
+  };
+
+  if (page && typeof page === 'object') {
+    activePageMonitors.set(page, monitor);
+  }
+  return monitor;
+}
+
 async function countAttachments(page, selectors) {
   const containerSelectors = selectors.gemini?.inputAreaContainer || [
     'input-area-v2',
@@ -284,8 +605,9 @@ async function countAttachments(page, selectors) {
   ];
   const previewSelectors = selectors.gemini?.attachmentPreview || [];
   const loadingSelectors = selectors.gemini?.attachmentLoading || [];
+  const errorSelectors = selectors.gemini?.attachmentError || [];
   return page.evaluate(
-    ({ containers, previews, loadings }) => {
+    ({ containers, previews, loadings, errors }) => {
       const isVisible = (el) => {
         if (!el) return false;
         const style = window.getComputedStyle(el);
@@ -317,6 +639,21 @@ async function countAttachments(page, selectors) {
         } catch {}
       }
 
+      // Deduplicate nested matches so parent+child preview nodes count as one attachment chip
+      const topLevelPreviews = [];
+      for (const el of seenPreviews) {
+        let hasMatchedAncestor = false;
+        let parent = el.parentElement;
+        while (parent && parent !== root) {
+          if (seenPreviews.has(parent)) {
+            hasMatchedAncestor = true;
+            break;
+          }
+          parent = parent.parentElement;
+        }
+        if (!hasMatchedAncestor) topLevelPreviews.push(el);
+      }
+
       const seenLoadings = new Set();
       for (const sel of loadings) {
         try {
@@ -326,33 +663,115 @@ async function countAttachments(page, selectors) {
         } catch {}
       }
 
-      return { previewCount: seenPreviews.size, loadingCount: seenLoadings.size, scoped: Boolean(scope) };
+      const seenErrors = new Set();
+      for (const sel of errors) {
+        try {
+          root.querySelectorAll(sel).forEach((el) => {
+            if (isVisible(el)) seenErrors.add(el);
+          });
+        } catch {}
+      }
+
+      return {
+        previewCount: topLevelPreviews.length,
+        loadingCount: seenLoadings.size,
+        errorCount: seenErrors.size,
+        scoped: Boolean(scope),
+      };
     },
-    { containers: containerSelectors, previews: previewSelectors, loadings: loadingSelectors }
+    { containers: containerSelectors, previews: previewSelectors, loadings: loadingSelectors, errors: errorSelectors }
   );
 }
 
-async function waitForAttachmentsSettled(page, before, expectedIncrease, selectors, timeoutMs = 30000) {
-  const deadline = Date.now() + timeoutMs;
+async function waitForAttachmentsSettled(page, before, expectedIncrease, selectors, timeoutMsOrOptions = 30000) {
+  const opts = typeof timeoutMsOrOptions === 'number'
+    ? { timeoutMs: timeoutMsOrOptions }
+    : (timeoutMsOrOptions || {});
+  const timeoutMs = Number.isFinite(opts.timeoutMs) ? opts.timeoutMs : 30000;
+  const networkMonitor = opts.networkMonitor || null;
+  const settleBufferMs = Number.isFinite(opts.settleBufferMs) ? Math.max(0, opts.settleBufferMs) : 300;
+  const minNetworkObserveMs = Number.isFinite(opts.minNetworkObserveMs) ? Math.max(0, opts.minNetworkObserveMs) : 400;
+  const partialGraceMs = Number.isFinite(opts.partialGraceMs) ? Math.max(0, opts.partialGraceMs) : 3000;
+  const pollIntervalMs = Number.isFinite(opts.pollIntervalMs) ? Math.max(20, opts.pollIntervalMs) : 150;
+
+  const start = Date.now();
+  const deadline = start + timeoutMs;
   let partialReadySince = 0;
+
   while (Date.now() < deadline) {
+    const net = networkMonitor?.getUploadState?.() || {
+      canObserve: false,
+      totalCount: 0,
+      activeCount: 0,
+      finishedCount: 0,
+      intermediateCount: 0,
+      hasUnfinalizedResume: false,
+      failedCount: 0,
+    };
     const status = await countAttachments(page, selectors);
-    const delta = status.previewCount - before.previewCount;
-    if (delta >= expectedIncrease && status.loadingCount === 0) {
-      await new Promise((r) => setTimeout(r, 250));
-      return true;
+    const errorCount = Number(status?.errorCount || 0);
+    const delta = Number(status?.previewCount || 0) - Number(before?.previewCount || 0);
+    const elapsed = Date.now() - start;
+
+    if (errorCount > 0) {
+      throw new Error('附件上传出现错误提示，已中止发送，请检查 Gemini 附件状态后重试');
     }
-    if (delta > 0 && status.loadingCount === 0) {
+    if (net.failedCount > 0 && net.activeCount === 0 && net.finishedCount === 0 && !net.hasUnfinalizedResume) {
+      throw new Error('附件上传网络请求失败，已中止发送，请重试');
+    }
+
+    // Gate 1: Network settled (HTTP 308 Resume Incomplete keeps gate closed until finalizing 200/201 + ProcessFile complete)
+    const networkReady = !net.canObserve || (
+      net.activeCount === 0
+      && !net.hasUnfinalizedResume
+      && (net.finishedCount > 0 || elapsed >= minNetworkObserveMs)
+    );
+    // Gate 2: DOM chips ready and no spinners/errors
+    const domFullReady = delta >= expectedIncrease && status.loadingCount === 0 && errorCount === 0;
+    let partialReady = false;
+    if (networkReady && delta > 0 && status.loadingCount === 0 && errorCount === 0) {
       if (!partialReadySince) partialReadySince = Date.now();
-      if (Date.now() - partialReadySince >= 750) {
-        return true;
+      if (Date.now() - partialReadySince >= partialGraceMs) {
+        partialReady = true;
       }
     } else {
       partialReadySince = 0;
     }
-    await new Promise((r) => setTimeout(r, 150));
+
+    // Gate 3: Angular token-binding settle buffer + re-verification
+    if (networkReady && (domFullReady || partialReady)) {
+      if (settleBufferMs > 0) {
+        await new Promise((r) => setTimeout(r, settleBufferMs));
+      }
+      const afterNet = networkMonitor?.getUploadState?.() || {
+        canObserve: false,
+        activeCount: 0,
+        finishedCount: 0,
+        intermediateCount: 0,
+        hasUnfinalizedResume: false,
+        failedCount: 0,
+      };
+      const after = await countAttachments(page, selectors);
+      if (Number(after?.errorCount || 0) > 0) {
+        throw new Error('附件上传出现错误提示，已中止发送，请检查 Gemini 附件状态后重试');
+      }
+      if (afterNet.failedCount > 0 && afterNet.activeCount === 0 && afterNet.finishedCount === 0 && !afterNet.hasUnfinalizedResume) {
+        throw new Error('附件上传网络请求失败，已中止发送，请重试');
+      }
+      if (afterNet.activeCount === 0 && !afterNet.hasUnfinalizedResume && after.loadingCount === 0) {
+        return {
+          settled: true,
+          finalPreviewCount: after.previewCount,
+          networkUploads: afterNet.finishedCount,
+        };
+      }
+      partialReadySince = 0;
+      continue;
+    }
+
+    await new Promise((r) => setTimeout(r, pollIntervalMs));
   }
-  return false;
+  return { settled: false };
 }
 
 function sanitizeFilename(name, fallback = 'file') {
@@ -360,10 +779,49 @@ function sanitizeFilename(name, fallback = 'file') {
   return cleaned || fallback;
 }
 
-async function setFilesViaInputOrChooser(page, filePaths, inputSelectors, selectors) {
-  if (!Array.isArray(filePaths) || filePaths.length === 0) return false;
+async function uploadViaNativeFileChooser(page, filePaths, selectors) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return { ok: false, reason: 'empty' };
+  if (typeof page?.waitForEvent !== 'function') return { ok: false, reason: 'no_wait_for_event' };
 
-  // 1. Prefer direct hidden <input type="file"> (fast, zero OS dialog)
+  const toolsBtn = await findFirstVisibleLocator(page, selectors.gemini?.uploadToolsButton || [], 3000);
+  if (!toolsBtn) return { ok: false, reason: 'tools_button_not_found' };
+
+  try {
+    await toolsBtn.locator.click({ timeout: 3000 });
+  } catch {
+    return { ok: false, reason: 'tools_button_click_failed' };
+  }
+
+  const menuItem = await findFirstVisibleLocator(page, selectors.gemini?.uploadFilesMenuItem || [], 3000);
+  if (!menuItem) {
+    await dismissOpenMenus(page, 2);
+    return { ok: false, reason: 'menu_item_not_found' };
+  }
+
+  const chooserPromise = page.waitForEvent('filechooser', { timeout: 5000 })
+    .then((fileChooser) => ({ ok: true, fileChooser }))
+    .catch((err) => ({ ok: false, error: err }));
+
+  try {
+    await menuItem.locator.click({ timeout: 3000 });
+  } catch {
+    await dismissOpenMenus(page, 2);
+    await chooserPromise;
+    return { ok: false, reason: 'menu_item_click_failed' };
+  }
+
+  const chooserRes = await chooserPromise;
+  if (!chooserRes.ok || !chooserRes.fileChooser) {
+    await dismissOpenMenus(page, 2);
+    return { ok: false, reason: 'filechooser_timeout' };
+  }
+
+  await chooserRes.fileChooser.setFiles(filePaths);
+  return { ok: true };
+}
+
+async function setFilesViaHiddenInput(page, filePaths, inputSelectors) {
+  if (!Array.isArray(filePaths) || filePaths.length === 0) return false;
   for (const sel of inputSelectors || []) {
     try {
       const loc = page.locator(sel).first();
@@ -373,21 +831,6 @@ async function setFilesViaInputOrChooser(page, filePaths, inputSelectors, select
       }
     } catch {
       // try next fallback selector
-    }
-  }
-
-  // 2. Fallback: click "+" Upload & tools -> Upload files with filechooser listener
-  const toolsBtn = await findFirstVisibleLocator(page, selectors.gemini?.uploadToolsButton || [], 3000);
-  if (toolsBtn) {
-    await toolsBtn.locator.click({ timeout: 3000 }).catch(() => toolsBtn.locator.evaluate((el) => el.click()));
-    const menuItem = await findFirstVisibleLocator(page, selectors.gemini?.uploadFilesMenuItem || [], 3000);
-    if (menuItem) {
-      const [fileChooser] = await Promise.all([
-        page.waitForEvent('filechooser', { timeout: 5000 }),
-        menuItem.locator.click({ timeout: 3000 }).catch(() => menuItem.locator.evaluate((el) => el.click())),
-      ]);
-      await fileChooser.setFiles(filePaths);
-      return true;
     }
   }
   return false;
@@ -451,7 +894,17 @@ export function resolveSafeWorkspaceAttachments(
   return resolved;
 }
 
-async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachments, extraDocFiles, selectors, timeoutMs = 30000) {
+async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments, extraDocFiles, selectors, options = {}) {
+  const {
+    timeoutMs = 30000,
+    networkMonitor = null,
+    settleBufferMs = 300,
+    minNetworkObserveMs = 400,
+    partialGraceMs = 3000,
+    pollIntervalMs = 150,
+    fallbackInterChannelDelayMs = 200,
+  } = options;
+
   const extraFileObjects = Array.isArray(extraDocFiles)
     ? extraDocFiles.filter((f) => f && f.filePath)
     : (extraDocFiles && extraDocFiles.filePath ? [extraDocFiles] : []);
@@ -466,20 +919,16 @@ async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachm
     return { count: 0, settled: true, channel: 'none' };
   }
 
-  // Fast path: pure images use synthetic ClipboardEvent paste
-  if (allArePureImages) {
-    const res = await pasteImagesIntoInput(page, inputLocator, attachments, selectors, timeoutMs);
-    return { count: attachments.length, settled: res.settled, channel: 'paste' };
-  }
-
-  // Mixed / document / code / video / bundle / context-notes path: native <input type="file"> / filechooser
+  // Materialize all attachments into a single unified list (plus doc/media subsets for fallback)
   const { tmpDir } = getGlobalBridgePaths();
   fs.mkdirSync(tmpDir, { recursive: true });
   const now = Date.now();
   const docPaths = [];
   const mediaPaths = [];
+  const allFilePaths = [];
 
   for (const f of extraFileObjects) {
+    allFilePaths.push(f.filePath);
     if (f.isMedia) mediaPaths.push(f.filePath);
     else docPaths.push(f.filePath);
   }
@@ -490,28 +939,66 @@ async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachm
     fs.writeFileSync(tmpPath, Buffer.from(item.base64, 'base64'));
     const mime = String(item.mimeType || '');
     const isMedia = Boolean(item.isImage || item.isVideo || mime.startsWith('image/') || mime.startsWith('video/'));
+    allFilePaths.push(tmpPath);
     if (isMedia) mediaPaths.push(tmpPath);
     else docPaths.push(tmpPath);
   });
 
+  if (allFilePaths.length === 0) {
+    return { count: 0, settled: true, channel: 'none' };
+  }
+
   const before = await countAttachments(page, selectors);
-  const expectedTotal = docPaths.length + mediaPaths.length;
+  networkMonitor?.markPhase('uploadTriggeredAt');
 
-  if (docPaths.length > 0) {
-    const ok = await setFilesViaInputOrChooser(page, docPaths, selectors.gemini?.fileInputDocs || [], selectors);
-    if (!ok) {
-      throw new Error('未能定位 Gemini 文档上传通道（请核对 config/selectors.json 中的 fileInputDocs）');
+  // Primary: native trusted click "+" -> Upload files / Files + single-batch filechooser.setFiles
+  let channel = '';
+  const chooserRes = await uploadViaNativeFileChooser(page, allFilePaths, selectors);
+  if (chooserRes.ok) {
+    channel = 'filechooser';
+  } else {
+    // Fallback 1: hidden <input type="file"> (with inter-channel pause when both docs and media exist)
+    let fallbackOk = true;
+    if (docPaths.length > 0) {
+      const okDocs = await setFilesViaHiddenInput(page, docPaths, selectors.gemini?.fileInputDocs || []);
+      if (!okDocs) {
+        throw new Error('未能定位 Gemini 文档上传通道（请核对 config/selectors.json 中的 fileInputDocs）');
+      }
+    }
+    if (docPaths.length > 0 && mediaPaths.length > 0 && fallbackInterChannelDelayMs > 0) {
+      await new Promise((r) => setTimeout(r, fallbackInterChannelDelayMs));
+    }
+    if (mediaPaths.length > 0) {
+      const okMedia = await setFilesViaHiddenInput(page, mediaPaths, selectors.gemini?.fileInputMedia || []);
+      if (!okMedia) {
+        if (allArePureImages) {
+          fallbackOk = false;
+        } else {
+          throw new Error('未能定位 Gemini 图片/视频上传通道（请核对 config/selectors.json 中的 fileInputMedia）');
+        }
+      }
+    }
+
+    if (fallbackOk) {
+      channel = 'input_files';
+    } else {
+      // Fallback 2: synthetic paste strictly for pure images when neither filechooser nor file input worked
+      const res = await pasteImagesIntoInput(page, inputLocator, attachments, selectors, timeoutMs);
+      networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: 'paste' });
+      return { count: attachments.length, settled: res.settled, channel: 'paste' };
     }
   }
-  if (mediaPaths.length > 0) {
-    const ok = await setFilesViaInputOrChooser(page, mediaPaths, selectors.gemini?.fileInputMedia || [], selectors);
-    if (!ok) {
-      throw new Error('未能定位 Gemini 图片/视频上传通道（请核对 config/selectors.json 中的 fileInputMedia）');
-    }
-  }
 
-  const settled = await waitForAttachmentsSettled(page, before, expectedTotal, selectors, Math.max(timeoutMs, 30000));
-  return { count: expectedTotal, settled, channel: 'input_files' };
+  const settleRes = await waitForAttachmentsSettled(page, before, allFilePaths.length, selectors, {
+    timeoutMs: Math.max(timeoutMs, 30000),
+    networkMonitor,
+    settleBufferMs,
+    minNetworkObserveMs,
+    partialGraceMs,
+    pollIntervalMs,
+  });
+  networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: channel });
+  return { count: allFilePaths.length, settled: settleRes.settled, channel };
 }
 
 async function isToolControlActive(locator) {
@@ -756,8 +1243,15 @@ async function pasteImagesIntoInput(page, inputLocator, images, selectors, timeo
   return { pasted: images.length, settled: false };
 }
 
-async function insertTextIntoInput(page, inputLocator, text) {
+async function insertTextIntoInput(page, inputLocator, text, options = {}) {
+  const preSendPauseMs = Number.isFinite(options.preSendPauseMs) ? Math.max(0, options.preSendPauseMs) : 240;
   await focusInputSafely(inputLocator);
+
+  // Clear residual ghost/placeholder text using native keyboard shortcuts
+  const selectAllKey = process.platform === 'darwin' ? 'Meta+A' : 'Control+A';
+  await page.keyboard?.press?.(selectAllKey)?.catch?.(() => {});
+  await page.keyboard?.press?.('Backspace')?.catch?.(() => {});
+
   try {
     const cdp = await page.context().newCDPSession(page);
     try {
@@ -769,18 +1263,28 @@ async function insertTextIntoInput(page, inputLocator, text) {
     await page.keyboard.insertText(text);
   }
 
-  // Fire input event so frameworks enable the send button
-  await inputLocator.evaluate((el) => {
-    el.dispatchEvent(new Event('input', { bubbles: true }));
-    el.dispatchEvent(new Event('change', { bubbles: true }));
-  }).catch(() => {});
+  if (preSendPauseMs > 0) {
+    await new Promise((r) => setTimeout(r, preSendPauseMs));
+  }
 }
 
-async function clickSendOrEnter(page, selectors, timeoutMs = 5000) {
+async function clickSendOrEnter(page, selectors, timeoutMs = 5000, options = {}) {
   const sendSelectors = selectors.gemini?.sendButton || [];
+  const networkMonitor = options.networkMonitor || null;
+  const postEnabledSettleMs = Number.isFinite(options.postEnabledSettleMs)
+    ? Math.max(0, options.postEnabledSettleMs)
+    : 0;
+  const inputLocator = options.inputLocator || null;
   const deadline = Date.now() + timeoutMs;
+  let sawDisabled = false;
 
   while (Date.now() < deadline) {
+    const uploadState = networkMonitor?.getUploadState?.();
+    if (uploadState && (uploadState.activeCount > 0 || uploadState.hasUnfinalizedResume)) {
+      await new Promise((r) => setTimeout(r, 150));
+      continue;
+    }
+
     for (const sel of sendSelectors) {
       try {
         const loc = page.locator(sel).first();
@@ -788,20 +1292,32 @@ async function clickSendOrEnter(page, selectors, timeoutMs = 5000) {
           const disabled = await loc.evaluate((el) => {
             return Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true');
           }).catch(() => true);
-          if (!disabled) {
-            try {
-              await loc.click({ timeout: 3000 });
-            } catch {
-              await loc.evaluate((el) => el.click());
-            }
-            return { sentVia: sel };
+          if (disabled) {
+            sawDisabled = true;
+            continue;
           }
+          if (sawDisabled && postEnabledSettleMs > 0) {
+            await new Promise((r) => setTimeout(r, postEnabledSettleMs));
+            sawDisabled = false;
+            const stillActive = networkMonitor?.getUploadState?.().activeCount || 0;
+            const stillDisabled = await loc.evaluate((el) => (
+              Boolean(el.disabled || el.getAttribute('aria-disabled') === 'true')
+            )).catch(() => true);
+            if (stillActive > 0 || stillDisabled) continue;
+          }
+          await loc.click({ timeout: 3000 });
+          return { sentVia: sel };
         }
-      } catch {}
+      } catch {
+        // Retry via native click rather than falling back to untrusted el.click()
+      }
     }
     await new Promise((r) => setTimeout(r, 200));
   }
 
+  if (inputLocator) {
+    await focusInputSafely(inputLocator);
+  }
   await page.keyboard.press('Enter');
   return { sentVia: 'Enter' };
 }
@@ -858,6 +1374,21 @@ export async function sendToGemini(page, payload, deps) {
   const navTimeout = config.sender?.navigationTimeoutMs ?? 20000;
   const uploadTimeout = config.sender?.imageUploadTimeoutMs ?? 15000;
   const newUrlTimeout = config.sender?.newUrlCaptureTimeoutMs ?? 20000;
+  const uploadSettleBufferMs = Number.isFinite(config.sender?.uploadSettleBufferMs)
+    ? config.sender.uploadSettleBufferMs
+    : 300;
+  const minNetworkObserveMs = Number.isFinite(config.sender?.minNetworkObserveMs)
+    ? config.sender.minNetworkObserveMs
+    : 400;
+  const preSendPauseMs = Number.isFinite(config.sender?.preSendPauseMs)
+    ? config.sender.preSendPauseMs
+    : 240;
+  const networkPostSendWatchMs = Number.isFinite(config.sender?.networkPostSendWatchMs)
+    ? config.sender.networkPostSendWatchMs
+    : 90000;
+  const fallbackInterChannelDelayMs = Number.isFinite(config.sender?.fallbackInterChannelDelayMs)
+    ? config.sender.fallbackInterChannelDelayMs
+    : 200;
 
   const attachments = Array.isArray(payload?.attachments) && payload.attachments.length > 0
     ? payload.attachments
@@ -1011,6 +1542,7 @@ export async function sendToGemini(page, payload, deps) {
   };
   writeSendDebugSnapshot(workspaceRoot, debugSnapshot);
 
+  let networkMonitor = null;
   try {
     // 1. Session URL routing
     if (!skipSessionRouting) {
@@ -1044,22 +1576,44 @@ export async function sendToGemini(page, payload, deps) {
     const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
     const toolActivated = Boolean(toolState.toolActivated);
 
-    // 4. Dual-channel attachment upload (pure images -> paste; docs/videos/bundle/notes -> setInputFiles / filechooser)
-    const uploadResult = await uploadFilesDualChannel(
+    // 4. Unified attachment upload (primary: native "+" -> filechooser single batch; fallback: hidden input / paste)
+    networkMonitor = createSendNetworkMonitor(page, {
+      workspaceRoot,
+      conversationId,
+      attachmentCount: attachments.length + extraDocFiles.length,
+    });
+    const uploadResult = await uploadFilesUnified(
       page,
       inputFound.locator,
       workspaceRoot,
       attachments,
       extraDocFiles,
       selectors,
-      uploadTimeout
+      {
+        timeoutMs: uploadTimeout,
+        networkMonitor,
+        settleBufferMs: uploadSettleBufferMs,
+        minNetworkObserveMs,
+        fallbackInterChannelDelayMs,
+      }
     );
 
-    // 5. Insert text and click send
+    // 5. Insert text via native focus/clear/insertText + micro-pause, then click send with trusted events
     if (promptText.trim().length > 0) {
-      await insertTextIntoInput(page, inputFound.locator, promptText);
+      await insertTextIntoInput(page, inputFound.locator, promptText, { preSendPauseMs });
+      networkMonitor.markPhase('textInsertedAt');
     }
-    const sendInfo = await clickSendOrEnter(page, selectors, 6000);
+    const pendingUploadsAtSendClick = networkMonitor.getUploadState().activeCount;
+    networkMonitor.markPhase('sendClickedAt', {
+      pendingUploadsAtSendClick,
+      uploadChannel: uploadResult.channel,
+    });
+    const sendInfo = await clickSendOrEnter(page, selectors, 6000, {
+      networkMonitor,
+      postEnabledSettleMs: uploadResult.count > 0 ? Math.min(250, uploadSettleBufferMs) : 0,
+      inputLocator: inputFound.locator,
+    });
+    networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
 
     // 6. Session binding & counter update
     if (conversationId) {
@@ -1105,15 +1659,19 @@ export async function sendToGemini(page, payload, deps) {
       }
     }
 
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
     writeSendDebugSnapshot(workspaceRoot, {
       ...debugSnapshot,
       status: 'sent',
       sentVia: sendInfo.sentVia,
       uploadChannel: uploadResult.channel,
       uploadSettled: uploadResult.settled,
+      pendingUploadsAtSendClick,
+      networkDiagPath: lastSendNetworkPath,
       toolActivated,
       finishedAt: new Date().toISOString(),
     });
+    networkMonitor.watchPostSendStream(networkPostSendWatchMs);
 
     const parts = [];
     if (uploadResult.count > 0) parts.push(`含 ${uploadResult.count} 个附件`);
@@ -1128,6 +1686,10 @@ export async function sendToGemini(page, payload, deps) {
       message: `✅ 已发送至 Gemini${parts.length > 0 ? `（${parts.join('，')}）` : ''}${warnSuffix}`,
     };
   } catch (err) {
+    if (networkMonitor) {
+      networkMonitor.persist('failed', { error: err?.message || String(err) });
+      networkMonitor.dispose();
+    }
     writeSendDebugSnapshot(workspaceRoot, {
       ...debugSnapshot,
       status: 'failed',

@@ -13,6 +13,7 @@ export function getGlobalBridgePaths() {
     pidPath: path.join(globalDir, 'daemon.pid'),
     logPath: path.join(globalDir, 'daemon.log'),
     lastSendDebugPath: path.join(globalDir, 'last_send_debug.json'),
+    lastSendNetworkPath: path.join(globalDir, 'last_send_network.json'),
     autostartDisabledPath: path.join(globalDir, 'autostart.disabled'),
     tmpDir: path.join(globalDir, 'tmp'),
     chromeProfileDir: path.join(globalDir, 'chrome-profile'),
@@ -76,6 +77,15 @@ export function writeSendDebugSnapshot(_workspaceRoot, snapshot) {
   try {
     const { lastSendDebugPath } = getGlobalBridgePaths();
     writeJsonAtomic(lastSendDebugPath, snapshot);
+  } catch {
+    // Best-effort diagnostics must never break the bridge flow.
+  }
+}
+
+export function writeSendNetworkSnapshot(_workspaceRoot, snapshot) {
+  try {
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    writeJsonAtomic(lastSendNetworkPath, snapshot);
   } catch {
     // Best-effort diagnostics must never break the bridge flow.
   }
