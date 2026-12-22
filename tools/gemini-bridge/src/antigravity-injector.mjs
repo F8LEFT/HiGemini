@@ -16,7 +16,7 @@ export function formatHandoffCommand(promptsConfig, specRelPath, assetRelPaths =
 
   const template =
     promptsConfig?.handoffCommandTemplate ||
-    '/apply-gemini @{{SPEC_PATH}}';
+    '/apply-gemini @{{SPEC_PATH}} 请按规范执行';
 
   return template
     .replace(/\{\{SPEC_PATH\}\}/g, specRelPath)

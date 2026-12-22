@@ -44,5 +44,5 @@
   "firstTurnTemplate": "{{USER_INPUT}}\n\n{{#IF_HAS_CONTEXT}}\n---\n#### 附：近期开发背景记录（共 {{TURN_COUNT}} 条）\n{{RECENT_TRANSCRIPT_SUMMARY}}\n{{/IF_HAS_CONTEXT}}\n\n（补充说明：{{MODE_DIRECTIVE}}）",
   "followUpTemplate": "{{USER_INPUT}}\n\n{{#IF_HAS_CONTEXT}}\n---\n#### 附：近期开发背景记录（共 {{TURN_COUNT}} 条）\n{{RECENT_TRANSCRIPT_SUMMARY}}\n{{/IF_HAS_CONTEXT}}",
   "summarizeTemplate": "我们已经通过上述多轮讨论确认了方案细节。请将刚才讨论敲定的**最终完整方案**汇总在接下来这一条回复中（剔除中途已被推翻的过渡想法），方便我直接留档并按这份终版方案动手开发：\n1. **终版设计与技术规范**（包含最终确认的布局视觉规范、交互状态流转、数据结构或架构约束；若涉及视觉调整，请一并附上最终版设计示意图）；\n2. **开发落地清单（Actionable Checklist）**：按执行顺序列出需要新增或修改的模块/文件职责、核心逻辑变更点与边界验收条件。",
-  "handoffCommandTemplate": "/apply-gemini @{{SPEC_PATH}}"
+  "handoffCommandTemplate": "/apply-gemini @{{SPEC_PATH}} 请按规范执行"
 }

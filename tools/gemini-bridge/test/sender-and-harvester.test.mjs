@@ -206,7 +206,7 @@ test('writeHarvestArtifacts writes assets, timestamped spec, and latest-spec.md'
     assert.ok(fs.existsSync(path.join(tmpDir, 'assets', 'turn-100-2.png')));
 
     const cmd = formatHandoffCommand(PROMPTS, saved.specRelPath, saved.assetRelPaths);
-    assert.equal(cmd, '/apply-gemini @.antigravity/specs/spec-20261219-102030.md');
+    assert.equal(cmd, '/apply-gemini @.antigravity/specs/spec-20261219-102030.md 请按规范执行');
 
     const withCanvas = writeHarvestArtifacts(
       tmpDir,
@@ -224,7 +224,7 @@ test('writeHarvestArtifacts writes assets, timestamped spec, and latest-spec.md'
     assert.ok(specWithCanvas.includes('.antigravity/specs/canvas-20261219-134000.html'));
     assert.equal(fs.readFileSync(withCanvas.latestSpecPath, 'utf8'), specWithCanvas);
     const cmdCanvas = formatHandoffCommand(PROMPTS, withCanvas.specRelPath, [], withCanvas.canvasRelPath);
-    assert.equal(cmdCanvas, '/apply-gemini @.antigravity/specs/spec-20261219-134000.md');
+    assert.equal(cmdCanvas, '/apply-gemini @.antigravity/specs/spec-20261219-134000.md 请按规范执行');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
