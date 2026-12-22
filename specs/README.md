@@ -23,3 +23,4 @@
 | **001** | `SDD Meta-Blueprint & Self-Hosting` | 内置 `sdd-blueprint.md`、Manifest 沙箱校验、仓库嗅探器、HUD 四路动态监测、`/apply-gemini` 三路分诊及 `HiGemini` 自身宪章与静态守卫落地 | **已完成（Pass 2 宪章、静态守卫与 CI 同构门禁已落盘）** |
 | **002** | `Transcript-Referenced File Quick-Attach` | 日志脱敏前纯函数文件引用提取与 Fail-Closed 沙箱、独立原文件直传通道（`workspaceAttachmentPaths`）、HUD 三处联动芯片与 10 槽位预算协调 | **已完成（96 项单测通过 + Mode A 实机运行）** |
 | **003** | `Zero-Search Handoff Index & /apply-gemini Routing` | 收割期纯函数交接索引头（`handoff-indexer.mjs`）、单文件时间戳 `/apply-gemini @spec-<ts>.md` 回传口令、省 Token 技能路由与 L3 单文件归档守卫 | **已完成（含 L4 宪章流程微调、单测与全局插件同步）** |
+| **004** | `Free-Chat Default & On-Demand Preset Templates` | 默认未选中自由提问态（`intentModeId = 'none'`）、4 预设改为按需点选/发后复位模板、提示词条件化清单与 `layerOrder` 单模块收敛护栏、`Spec模板` 取消默认强挂 | **已完成（含单测与 Mode A 实机验证）** |

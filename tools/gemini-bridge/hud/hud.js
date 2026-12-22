@@ -212,7 +212,8 @@
     popoverOpen: false,
     wsPopoverOpen: false,
     summarizeFirst: false,
-    intentModeId: intentModes[0].id,
+    intentModeId: 'none',
+    lastSentPreset: null,
     geminiTool: '',
     turns: 3,
     contextDensity: 'auto',
@@ -239,6 +240,7 @@
 
   const expandedTurnIds = new Set();
   const dismissedBundleKeys = new Set();
+  const autoAddedBundleKeys = new Set();
 
   let wsSearchTimer = null;
   let silentTurnsInFlight = false;
@@ -426,6 +428,11 @@
     if (typeof next.workspaceName === 'string') state.workspaceName = next.workspaceName;
     if (typeof next.boundUrl === 'string') state.boundUrl = next.boundUrl;
     if (typeof next.boundChatId === 'string') state.boundChatId = next.boundChatId;
+    if ('lastSentPreset' in next) {
+      state.lastSentPreset = typeof next.lastSentPreset === 'string' && next.lastSentPreset.trim()
+        ? next.lastSentPreset.trim()
+        : null;
+    }
     if (typeof next.isLockedToPage === 'boolean') state.isLockedToPage = next.isLockedToPage;
     if (Array.isArray(next.availableSessions)) state.availableSessions = next.availableSessions;
     if (Array.isArray(next.sentBundleKeys)) state.sentBundleKeys = next.sentBundleKeys.slice();
@@ -441,9 +448,14 @@
     ) {
       state.selectedBundleKeys = [];
       dismissedBundleKeys.clear();
+      autoAddedBundleKeys.clear();
       state.selectedRefAttachments.clear();
       state.turnCandidates = [];
       state.selectedTurnIds = null;
+      state.intentModeId = 'none';
+      renderPills();
+      syncDensityButton();
+      syncClipboardWatcher();
     }
     if (Number.isFinite(next.defaultTurns)) {
       state.defaultTurns = next.defaultTurns;
@@ -708,14 +720,17 @@
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'ag-pill';
-      btn.setAttribute('role', 'radio');
+      btn.setAttribute('role', 'button');
       const active = mode.id === state.intentModeId;
-      btn.setAttribute('aria-checked', String(active));
+      btn.setAttribute('aria-pressed', String(active));
       btn.setAttribute('data-active', String(active));
       btn.setAttribute('data-mode-id', mode.id);
-      btn.title = mode.label || mode.compactLabel || mode.id;
+      const baseLabel = mode.label || mode.compactLabel || mode.id;
+      btn.title = active
+        ? `${baseLabel}（已启用，再次点击取消恢复自由提问）`
+        : `${baseLabel}（按需点选启用模板）`;
       btn.textContent = mode.compactLabel || mode.label;
-      btn.addEventListener('click', () => selectIntentMode(mode.id));
+      btn.addEventListener('click', () => selectIntentMode(mode.id, { toggle: true }));
       pillsContainer.appendChild(btn);
     }
   }
@@ -1109,21 +1124,38 @@
 
   function syncPresetBundlesForMode(modeId) {
     const bundles = getSddBundlesMap();
-    const keys = Object.keys(bundles);
-    if (keys.length === 0) return;
-    let added = false;
-    for (const key of keys) {
+    const isFree = !modeId || modeId === 'none';
+    let changed = false;
+
+    // Unmount previously auto-added bundles that no longer match the active template
+    for (const key of Array.from(autoAddedBundleKeys)) {
       const entry = bundles[key];
-      if (!entry || !Array.isArray(entry.files) || entry.files.length === 0) continue;
-      const defaults = Array.isArray(entry.defaultForPresets) ? entry.defaultForPresets : [];
-      if (!defaults.includes(modeId)) continue;
-      if (state.sentBundleKeys.includes(key)) continue;
-      if (dismissedBundleKeys.has(key)) continue;
-      if (state.selectedBundleKeys.includes(key)) continue;
-      state.selectedBundleKeys.push(key);
-      added = true;
+      const defaults = Array.isArray(entry && entry.defaultForPresets) ? entry.defaultForPresets : [];
+      if (isFree || !defaults.includes(modeId)) {
+        autoAddedBundleKeys.delete(key);
+        if (state.selectedBundleKeys.includes(key)) {
+          state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
+          changed = true;
+        }
+      }
     }
-    if (added) {
+
+    if (!isFree) {
+      for (const key of Object.keys(bundles)) {
+        const entry = bundles[key];
+        if (!entry || !Array.isArray(entry.files) || entry.files.length === 0) continue;
+        const defaults = Array.isArray(entry.defaultForPresets) ? entry.defaultForPresets : [];
+        if (!defaults.includes(modeId)) continue;
+        if (state.sentBundleKeys.includes(key)) continue;
+        if (dismissedBundleKeys.has(key)) continue;
+        if (state.selectedBundleKeys.includes(key)) continue;
+        state.selectedBundleKeys.push(key);
+        autoAddedBundleKeys.add(key);
+        changed = true;
+      }
+    }
+
+    if (changed) {
       renderImages();
       renderSddWorkspaceHeader();
       renderWorkspaceSummary();
@@ -1182,9 +1214,11 @@
         if (state.selectedBundleKeys.includes(key)) {
           state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
           dismissedBundleKeys.add(key);
+          autoAddedBundleKeys.delete(key);
         } else {
           state.selectedBundleKeys.push(key);
           dismissedBundleKeys.delete(key);
+          autoAddedBundleKeys.delete(key);
         }
         renderSddWorkspaceHeader();
         renderWorkspaceSummary();
@@ -1324,6 +1358,7 @@
         e.stopPropagation();
         state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
         dismissedBundleKeys.add(key);
+        autoAddedBundleKeys.delete(key);
         renderSddWorkspaceHeader();
         renderWorkspaceSummary();
         renderImages();
@@ -1537,7 +1572,16 @@
   }
 
   function syncModeMeta() {
-    const mode = intentModes.find((m) => m.id === state.intentModeId) || intentModes[0];
+    if (!state.intentModeId || state.intentModeId === 'none') {
+      promptInput.placeholder = '自由提问：直接输入问题、核对要点或附带日志/文件…（上方 4 个模板按需点选，⌘↵ 发送）';
+      if (modeHintEl) {
+        modeHintEl.textContent = state.contextDensity === 'full'
+          ? '📚 完整上下文 (25k) · 已关闭单轮截断，保留全部所选纯对话'
+          : '💬 自由提问 · 仅传递所选日志与附件，不附加视角引导（上方模板按需点选）';
+      }
+      return;
+    }
+    const mode = intentModes.find((m) => m.id === state.intentModeId);
     if (mode && mode.placeholder) {
       promptInput.placeholder = mode.placeholder;
     }
@@ -1560,11 +1604,12 @@
     syncModeMeta();
   }
 
-  function selectIntentMode(modeId) {
-    state.intentModeId = modeId;
+  function selectIntentMode(modeId, { toggle = true } = {}) {
+    const nextMode = toggle && modeId === state.intentModeId ? 'none' : (modeId || 'none');
+    state.intentModeId = nextMode;
     renderPills();
     syncDensityButton();
-    syncPresetBundlesForMode(modeId);
+    syncPresetBundlesForMode(nextMode);
     if (state.previewOpen) refreshTranscriptPreview();
     syncClipboardWatcher();
   }
@@ -1873,6 +1918,8 @@
     const draftIncludeGitDiff = state.includeGitDiff;
     const draftSelectedBundleKeys = state.selectedBundleKeys.slice();
     const draftDismissedBundleKeys = Array.from(dismissedBundleKeys);
+    const draftAutoAddedBundleKeys = Array.from(autoAddedBundleKeys);
+    const draftIntentModeId = state.intentModeId;
     const draftGeminiTool = state.geminiTool;
     const draftSelectedTurnIds = Array.isArray(state.selectedTurnIds) ? state.selectedTurnIds.slice() : null;
     const sddBundles = getSddBundlesMap();
@@ -1900,7 +1947,7 @@
     showToast('⏳ 正在向 Gemini 注入内容与附件…', 'info', 0);
     try {
       const res = await rpc('sendPrompt', {
-        intentModeId: state.intentModeId,
+        intentModeId: draftIntentModeId,
         contextDensity: state.contextDensity,
         userInput: text,
         turns: includeContext.checked ? state.turns : 0,
@@ -1922,17 +1969,22 @@
       state.selectedRefAttachments.clear();
       state.includeGitDiff = false;
       state.selectedBundleKeys = [];
+      state.intentModeId = 'none';
       state.geminiTool = '';
       state.selectedTurnIds = null;
       expandedTurnIds.clear();
       dismissedBundleKeys.clear();
+      autoAddedBundleKeys.clear();
       state.previewOpen = false;
       previewBox.hidden = true;
       dismissedHashes.clear();
       seenClipboardHashes.clear();
       if (gitDiffCheck) gitDiffCheck.checked = false;
+      renderPills();
+      syncDensityButton();
       syncContextControls();
       syncToolButtons();
+      syncClipboardWatcher();
       renderSddWorkspaceHeader();
       renderWorkspaceSummary();
       renderRefQuickBar();
@@ -1950,11 +2002,17 @@
       state.selectedBundleKeys = draftSelectedBundleKeys;
       dismissedBundleKeys.clear();
       for (const k of draftDismissedBundleKeys) dismissedBundleKeys.add(k);
+      autoAddedBundleKeys.clear();
+      for (const k of draftAutoAddedBundleKeys) autoAddedBundleKeys.add(k);
+      state.intentModeId = draftIntentModeId;
       state.geminiTool = draftGeminiTool;
       state.selectedTurnIds = draftSelectedTurnIds;
       if (gitDiffCheck) gitDiffCheck.checked = draftIncludeGitDiff;
+      renderPills();
+      syncDensityButton();
       syncContextControls();
       syncToolButtons();
+      syncClipboardWatcher();
       renderSddWorkspaceHeader();
       renderWorkspaceSummary();
       renderRefQuickBar();
@@ -2136,7 +2194,7 @@
     wsSddInitBtn.addEventListener('click', async (e) => {
       e.stopPropagation();
       setWsPopoverOpen(false);
-      selectIntentMode('architecture');
+      selectIntentMode('architecture', { toggle: false });
       showToast('⏳ 正在嗅探仓库结构并打包元宪章蓝图…', 'info', 0);
       try {
         const res = await rpc('prepareSddInit', { pageUrl: location.href });
@@ -2168,6 +2226,7 @@
       state.includeGitDiff = false;
       for (const key of state.selectedBundleKeys) dismissedBundleKeys.add(key);
       state.selectedBundleKeys = [];
+      autoAddedBundleKeys.clear();
       if (gitDiffCheck) gitDiffCheck.checked = false;
       renderWorkspaceCandidates();
       renderWsRefSection();

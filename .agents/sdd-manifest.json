@@ -21,9 +21,7 @@
         "specs/README.md",
         "specs/_templates/spec.md"
       ],
-      "defaultForPresets": [
-        "planning"
-      ]
+      "defaultForPresets": []
     }
   },
   "monitoredPaths": {

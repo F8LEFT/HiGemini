@@ -304,6 +304,7 @@ function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, expli
     workspaceName: resolved.workspaceName || path.basename(defaultWorkspaceRoot),
     boundUrl: resolved.binding?.url || '',
     boundChatId: resolved.binding?.chatId || '',
+    lastSentPreset: resolved.binding?.lastSentPreset ?? null,
     sentBundleKeys,
     sddStatus: buildHudSddSummary(targetWsRoot, sentBundleKeys),
     isLockedToPage: Boolean(resolved.isLockedToPage),
@@ -635,7 +636,7 @@ export async function startBridge(options = {}) {
       }
       const parserOpts = {
         transcriptConfig: config.transcript,
-        intentModeId: data?.intentModeId || 'planning',
+        intentModeId: data?.intentModeId || 'none',
         density: data?.contextDensity || 'auto',
         monitoredKeywords: loadedSdd.initialized ? (loadedSdd.manifest?.monitoredKeywords || null) : null,
       };

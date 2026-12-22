@@ -429,6 +429,44 @@ test('buildManifestGuidanceSuffix and buildPrompt weave Canvas prototype specs a
   // Disabled UI prototype omits Canvas clause cleanly
   const disabledManifest = { ...manifest, uiPrototype: { ...manifest.uiPrototype, enabled: false } };
   assert.equal(buildManifestGuidanceSuffix({ intentModeId: 'ui_review', geminiTool: 'canvas', manifest: disabledManifest }), '');
+
+  // Single-module convergence guardrail inside layerOrder clause
+  assert.ok(firstPlanPrompt.includes('未触及的其他层级直接跳过'));
+  assert.ok(firstPlanPrompt.includes('实际触及的模块子集'));
+  assert.ok(firstPlanPrompt.includes('无需强行凑清单'));
+
+  // Free-chat mode (`intentModeId: 'none'` or omitted) injects ZERO directive, layerOrder, or Canvas clause
+  assert.equal(resolveDirectiveMode({ sendCount: 2, lastSentPreset: 'planning' }, 'none').shouldIncludeDirective, false);
+  assert.equal(resolveDirectiveMode({ sendCount: 2, lastSentPreset: 'none' }, 'planning').shouldIncludeDirective, true);
+  assert.equal(resolveDirectiveMode({ sendCount: 2, lastSentPreset: 'none' }, 'planning').isPresetSwitch, false);
+  assert.equal(buildManifestGuidanceSuffix({ intentModeId: 'none', geminiTool: 'canvas', manifest }), '');
+  assert.equal(
+    buildPrompt(PROMPTS, {
+      intentModeId: 'none',
+      userInput: '帮忙检查下这几家是否合理，是否可以继续推进',
+      geminiTool: 'canvas',
+      manifest,
+      includeDirective: true,
+    }),
+    '帮忙检查下这几家是否合理，是否可以继续推进'
+  );
+  assert.equal(
+    buildPrompt(PROMPTS, {
+      userInput: '纯自由提问',
+      manifest,
+    }),
+    '纯自由提问'
+  );
+  assert.equal(
+    buildPrompt(PROMPTS, {
+      intentModeId: 'none',
+      userInput: '结合附件看看',
+      contextAttachedFilename: 'recent-dev-notes-999.md',
+      turnCount: 2,
+      manifest,
+    }),
+    '结合附件看看\n\n（我把近期 2 条相关的开发背景记录整理在了附件 `recent-dev-notes-999.md` 里，供你参考。）'
+  );
 });
 
 test('activateGeminiTool expands More tools submenu on hover, clicks menuitemcheckbox Canvas, and skips toggle when already checked', async () => {

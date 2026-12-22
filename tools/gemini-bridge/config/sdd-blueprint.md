@@ -101,7 +101,7 @@
     "specTemplates": {
       "label": "📄 Spec模板",
       "files": ["specs/README.md", "specs/_templates/spec.md"],
-      "defaultForPresets": ["planning"]
+      "defaultForPresets": []
     }
   },
   "monitoredPaths": {

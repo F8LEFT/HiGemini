@@ -80,16 +80,25 @@ function resolveIntentModeLabel(promptsConfig, intentModeId) {
  * Determines whether the prompt should append a preset directive suffix and whether
  * it represents a mid-session preset switch instead of a first turn or same-preset follow-up.
  */
-export function resolveDirectiveMode(binding, intentModeId = 'planning') {
-  const currentPreset = String(intentModeId || 'planning').trim() || 'planning';
+export function resolveDirectiveMode(binding, intentModeId = 'none') {
+  const raw = String(intentModeId || 'none').trim() || 'none';
+  const currentPreset = raw.toLowerCase() === 'none' ? 'none' : raw;
   const lastSentPreset = typeof binding?.lastSentPreset === 'string' && binding.lastSentPreset.trim()
     ? binding.lastSentPreset.trim()
     : null;
-  if (!lastSentPreset) {
+  if (currentPreset === 'none') {
+    return {
+      shouldIncludeDirective: false,
+      isPresetSwitch: false,
+      lastSentPreset,
+      currentPreset: 'none',
+    };
+  }
+  if (!lastSentPreset || lastSentPreset === 'none') {
     return {
       shouldIncludeDirective: true,
-      isPresetSwitch: Boolean(binding && binding.sendCount >= 1),
-      lastSentPreset: null,
+      isPresetSwitch: false,
+      lastSentPreset,
       currentPreset,
     };
   }
@@ -113,8 +122,9 @@ export function resolveDirectiveMode(binding, intentModeId = 'planning') {
  * Builds gentle, first-person SDD manifest guidance clauses (Canvas prototype specs
  * and layer-ordered checklist hints) to weave naturally into the prompt suffix.
  */
-export function buildManifestGuidanceSuffix({ intentModeId = 'planning', geminiTool = '', manifest = null } = {}) {
+export function buildManifestGuidanceSuffix({ intentModeId = 'none', geminiTool = '', manifest = null } = {}) {
   if (!manifest || typeof manifest !== 'object') return '';
+  if (!intentModeId || String(intentModeId).trim().toLowerCase() === 'none') return '';
   const clauses = [];
 
   if (
@@ -143,7 +153,7 @@ export function buildManifestGuidanceSuffix({ intentModeId = 'planning', geminiT
     && manifest.executionWorkflow.layerOrder.length > 0
   ) {
     const order = manifest.executionWorkflow.layerOrder.join(' → ');
-    clauses.push(`整理【开发落地清单】时，麻烦尽量按本项目 ${order} 的模块依赖顺序组织改动项，方便后续分段验证。`);
+    clauses.push(`请严格聚焦本次问题实际涉及的模块，未触及的其他层级直接跳过，切勿为了完整性强行扩展上下游；仅当改动确实跨多个模块且需要输出【开发落地清单】时，再对实际触及的模块子集按本项目 ${order} 的依赖顺序排列。`);
   }
 
   return clauses.join('');
@@ -154,7 +164,7 @@ export function buildManifestGuidanceSuffix({ intentModeId = 'planning', geminiT
  */
 export function buildPrompt(promptsConfig, options = {}) {
   const {
-    intentModeId = 'planning',
+    intentModeId = 'none',
     userInput = '',
     transcriptSummary = '',
     turnCount = 0,
@@ -167,9 +177,12 @@ export function buildPrompt(promptsConfig, options = {}) {
     contextAttachedFilename = '',
   } = options;
 
-  const shouldIncludeDirective = includeDirective !== undefined
-    ? Boolean(includeDirective)
-    : (!isFollowUp || Boolean(isPresetSwitch));
+  const isFreeMode = !intentModeId || String(intentModeId).trim().toLowerCase() === 'none';
+  const shouldIncludeDirective = isFreeMode
+    ? false
+    : (includeDirective !== undefined
+        ? Boolean(includeDirective)
+        : (!isFollowUp || Boolean(isPresetSwitch)));
 
   const template = shouldIncludeDirective
     ? promptsConfig.firstTurnTemplate
@@ -219,7 +232,8 @@ export function buildPrompt(promptsConfig, options = {}) {
 
   // On same-preset follow-ups, still append gentle Canvas prototype specs if user explicitly toggled Canvas on.
   if (
-    !shouldIncludeDirective
+    !isFreeMode
+    && !shouldIncludeDirective
     && geminiTool === 'canvas'
     && (intentModeId === 'planning' || intentModeId === 'ui_review')
     && manifest?.uiPrototype?.enabled === true
@@ -882,7 +896,7 @@ export async function sendToGemini(page, payload, deps) {
   const selectedTurnIds = rawTextOverride === null && Array.isArray(payload?.selectedTurnIds)
     ? payload.selectedTurnIds
     : null;
-  const currentPreset = String(payload?.intentModeId || 'planning').trim() || 'planning';
+  const currentPreset = String(payload?.intentModeId || 'none').trim() || 'none';
   const presetToPersist = rawTextOverride === null ? currentPreset : null;
   const sentBundleKeysToPersist = rawTextOverride === null && Array.isArray(payload?.sentBundleKeys)
     ? payload.sentBundleKeys.filter((k) => typeof k === 'string' && k.trim())
