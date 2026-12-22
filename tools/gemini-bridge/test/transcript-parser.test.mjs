@@ -5,11 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import {
   classifyTurnTag,
+  computeRefPriorityTier,
   extractHandoffTopic,
   extractTurnFileReferences,
   formatTurnsForPrompt,
   listRecentTurnCandidates,
   parseTranscriptRecord,
+  rankReferencedFilesAcrossTurns,
   readRecentTurns,
   resolveTranscriptBudget,
   sanitizeMessageText,
@@ -507,7 +509,7 @@ test('extractTurnFileReferences parses raw links/backticks/@refs, enforces Fail-
     fs.symlinkSync(outsidePath, escapeLinkPath);
 
     const rawText = [
-      '先看了代码 `src/worker.mjs`，随后导出报告：',
+      '先看了代码 [worker.mjs](src/worker.mjs)，并顺手提到不可点击代码 `src/worker.mjs` 之外的 `src/unclickable.mjs`，随后导出报告：',
       `- [stats](file://${csvPath}#L10-L25)`,
       `- [summary](docs/perf-report.md#L1-L5)`,
       '- 图表：`charts/plot.png`，备注：@docs/notes.txt',
@@ -520,15 +522,17 @@ test('extractTurnFileReferences parses raw links/backticks/@refs, enforces Fail-
       '- 不存在：`reports/missing.csv`',
     ].join('\n');
 
+    fs.writeFileSync(path.join(srcDir, 'unclickable.mjs'), 'export const y = 2;\n', 'utf8');
+
     const refs = extractTurnFileReferences(rawText, { workspaceRoot: tmpWs });
     assert.deepEqual(
-      refs.map((r) => ({ relPath: r.relPath, category: r.category })),
+      refs.map((r) => ({ relPath: r.relPath, category: r.category, clickable: r.clickable, priorityTier: r.priorityTier })),
       [
-        { relPath: 'reports/q4-stats.csv', category: 'report' },
-        { relPath: 'docs/perf-report.md', category: 'doc' },
-        { relPath: 'docs/notes.txt', category: 'doc' },
-        { relPath: 'charts/plot.png', category: 'media' },
-        { relPath: 'src/worker.mjs', category: 'code' },
+        { relPath: 'reports/q4-stats.csv', category: 'report', clickable: true, priorityTier: 0 },
+        { relPath: 'docs/notes.txt', category: 'doc', clickable: true, priorityTier: 1 },
+        { relPath: 'docs/perf-report.md', category: 'doc', clickable: true, priorityTier: 1 },
+        { relPath: 'charts/plot.png', category: 'media', clickable: false, priorityTier: 1 },
+        { relPath: 'src/worker.mjs', category: 'code', clickable: true, priorityTier: 2 },
       ]
     );
     assert.ok(refs.every((r) => r.sizeBytes > 0 && r.ext.startsWith('.')));
@@ -552,7 +556,7 @@ test('extractTurnFileReferences parses raw links/backticks/@refs, enforces Fail-
         step_index: 2,
         source: 'MODEL',
         type: 'PLANNER_RESPONSE',
-        response: `已完成统计，详见 [stats.csv](file://${csvPath}#L1-L20) 与 \`src/worker.mjs\`。`,
+        response: `已完成统计，详见 [stats.csv](file://${csvPath}#L1-L20)、[worker.mjs](src/worker.mjs) 与未链接 \`src/unclickable.mjs\`。`,
       },
     ];
     fs.writeFileSync(transcriptPath, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
@@ -569,4 +573,108 @@ test('extractTurnFileReferences parses raw links/backticks/@refs, enforces Fail-
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpOutside, { recursive: true, force: true });
   }
+});
+
+test('extractTurnFileReferences strips fenced code blocks, downgrades engineering JSON/test files, and respects excludedRelPaths', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-refs-noise-'));
+  try {
+    fs.mkdirSync(path.join(tmpWs, 'src'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'test'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'config'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'docs'), { recursive: true });
+    fs.mkdirSync(path.join(tmpWs, 'reports'), { recursive: true });
+
+    fs.writeFileSync(path.join(tmpWs, 'src', 'index.mjs'), 'export {};\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'src', 'foo.mjs'), 'export {};\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'test', 'foo.test.mjs'), 'import test from "node:test";\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'package.json'), '{"name":"demo"}\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'config', 'prompts.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'config', 'selectors.json'), '{}\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'reports', 'metrics.json'), '{"p99":12}\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'docs', 'constitution.md'), '# Constitution\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, 'README.md'), '# Readme\n', 'utf8');
+    fs.mkdirSync(path.join(tmpWs, '.antigravity', 'specs', 'assets'), { recursive: true });
+    fs.writeFileSync(path.join(tmpWs, 'reports', 'in-fence.csv'), 'a,b\n1,2\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, '.antigravity', 'specs', 'spec-20261222-140052.md'), '# Spec\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, '.antigravity', 'specs', 'canvas-20261222-140052.html'), '<html></html>\n', 'utf8');
+    fs.writeFileSync(path.join(tmpWs, '.antigravity', 'specs', 'assets', 'turn-1.png'), Buffer.from([137, 80, 78, 71]));
+
+    const text = [
+      '```bash',
+      'node --check src/index.mjs',
+      'cat `reports/in-fence.csv`',
+      '[fenced](reports/in-fence.csv)',
+      '```',
+      '请结合 @.antigravity/specs/spec-20261222-140052.md 与 [canvas](.antigravity/specs/canvas-20261222-140052.html) 和 [img](.antigravity/specs/assets/turn-1.png)。',
+      '修改了 `src/foo.mjs`、`test/foo.test.mjs`、`package.json`、`config/prompts.json`、`config/selectors.json`。',
+      '也参考了 `docs/constitution.md` 和 `README.md`。',
+      '点击查看 [package.json](package.json)、[foo.test.mjs](test/foo.test.mjs) 和 `reports/metrics.json`。',
+    ].join('\n');
+
+    const refs = extractTurnFileReferences(text, {
+      workspaceRoot: tmpWs,
+      excludedRelPaths: ['docs/constitution.md'],
+    });
+    assert.deepEqual(
+      refs.map((r) => ({ relPath: r.relPath, category: r.category, priorityTier: r.priorityTier, isConfig: r.isConfig, isTest: r.isTest })),
+      [
+        { relPath: 'reports/metrics.json', category: 'report', priorityTier: 1, isConfig: false, isTest: false },
+        { relPath: 'test/foo.test.mjs', category: 'code', priorityTier: 3, isConfig: false, isTest: true },
+        { relPath: 'package.json', category: 'code', priorityTier: 3, isConfig: true, isTest: false },
+      ]
+    );
+    assert.equal(computeRefPriorityTier({ clickable: false, category: 'code', isTest: false, isConfig: false }), 4);
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'package.json').category, 'code');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'reports/metrics.json').category, 'report');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, '.antigravity/specs/spec-20261222-140052.md').reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, '.antigravity/specs/canvas-20261222-140052.html').reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, '.antigravity/specs/assets/turn-1.png').reason, 'ignored_path');
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('rankReferencedFilesAcrossTurns applies strict 4-tuple lexicographical sorting and upgrades cross-turn clickability', () => {
+  const turns = [
+    {
+      turnNumber: 8,
+      referencedFiles: [
+        { relPath: 'reports/old.csv', ext: '.csv', sizeBytes: 100, category: 'report', clickable: true, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 10 },
+        { relPath: 'reports/upgraded.csv', ext: '.csv', sizeBytes: 120, category: 'report', clickable: true, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 20 },
+      ],
+    },
+    {
+      turnNumber: 10,
+      referencedFiles: [
+        { relPath: 'reports/new.csv', ext: '.csv', sizeBytes: 200, category: 'report', clickable: true, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 10 },
+        { relPath: 'reports/upgraded.csv', ext: '.csv', sizeBytes: 120, category: 'report', clickable: false, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 50 },
+        { relPath: 'reports/inline.csv', ext: '.csv', sizeBytes: 90, category: 'report', clickable: false, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 30 },
+        { relPath: 'docs/guide.md', ext: '.md', sizeBytes: 300, category: 'doc', clickable: true, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 40 },
+        { relPath: 'docs/user-at.md', ext: '.md', sizeBytes: 300, category: 'doc', clickable: true, isTest: false, isConfig: false, isUserAt: true, mentionOrder: 5 },
+        { relPath: 'src/core.mjs', ext: '.mjs', sizeBytes: 500, category: 'code', clickable: true, isTest: false, isConfig: false, isUserAt: false, mentionOrder: 60 },
+        { relPath: 'test/core.test.mjs', ext: '.mjs', sizeBytes: 400, category: 'code', clickable: true, isTest: true, isConfig: false, isUserAt: false, mentionOrder: 70 },
+      ],
+    },
+  ];
+
+  const ranked = rankReferencedFilesAcrossTurns(turns);
+  assert.deepEqual(
+    ranked.map((r) => ({ relPath: r.relPath, priorityTier: r.priorityTier, turnNumber: r.turnNumber, clickable: r.clickable })),
+    [
+      // P0: turn 10 clickable CSVs (upgraded.csv kept clickable from #8 and took turn 10 from #10)
+      { relPath: 'reports/upgraded.csv', priorityTier: 0, turnNumber: 10, clickable: true },
+      { relPath: 'reports/new.csv', priorityTier: 0, turnNumber: 10, clickable: true },
+      // P0: turn 8 clickable CSV
+      { relPath: 'reports/old.csv', priorityTier: 0, turnNumber: 8, clickable: true },
+      // P1: same turn 10 -> clickable beats inline_code; within clickable, user @file beats assistant link
+      { relPath: 'docs/user-at.md', priorityTier: 1, turnNumber: 10, clickable: true },
+      { relPath: 'docs/guide.md', priorityTier: 1, turnNumber: 10, clickable: true },
+      { relPath: 'reports/inline.csv', priorityTier: 1, turnNumber: 10, clickable: false },
+      // P2: clickable non-test code
+      { relPath: 'src/core.mjs', priorityTier: 2, turnNumber: 10, clickable: true },
+      // P3: clickable test file
+      { relPath: 'test/core.test.mjs', priorityTier: 3, turnNumber: 10, clickable: true },
+    ]
+  );
+  assert.deepEqual(ranked[0].turnNumbers, [10, 8]);
 });

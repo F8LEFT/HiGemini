@@ -542,6 +542,7 @@ function buildTurnId(turn, seenIds) {
 const DEFAULT_REF_MAX_BYTES = 20 * 1024 * 1024;
 const REF_IGNORED_SEGMENTS = new Set([
   '.git',
+  '.antigravity',
   'node_modules',
   '.venv',
   '__pycache__',
@@ -570,13 +571,59 @@ const REF_SENSITIVE_BASENAME_RES = [
 const REF_REPORT_EXTS = new Set(['.csv', '.tsv', '.json', '.jsonl', '.parquet', '.xlsx', '.xls', '.html', '.htm']);
 const REF_DOC_EXTS = new Set(['.pdf', '.md', '.markdown', '.txt', '.docx', '.doc', '.rtf', '.yaml', '.yml', '.xml']);
 const REF_MEDIA_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.mp4', '.mov', '.webm']);
-const REF_CATEGORY_PRIORITY = { report: 0, doc: 1, media: 2, code: 3 };
+const REF_TEST_BASENAME_RE = /(?:\.|_)(?:test|spec)\.[a-z0-9]+$/i;
+const REF_TEST_SEGMENTS = new Set(['test', 'tests', '__tests__']);
+const REF_CONFIG_JSON_BASENAME_RES = [
+  /^package(?:-lock)?\.json$/i,
+  /^(?:tsconfig|jsconfig)(?:\.[^/]+)?\.json$/i,
+  /config[^/]*\.json$/i,
+  /manifest[^/]*\.json$/i,
+  /^(?:selectors|prompts|hooks|plugin|mcp_config|mcp|eslint|prettier|babel|vitest|jest|biome|turbo|nx|lerna|composer|renovate|dependabot|settings|launch|tasks|extensions)\.json$/i,
+  /^schema[^/]*\.json$/i,
+  /\.schema\.json$/i,
+];
+const REF_REPORT_JSON_HINT_RE = /(?:report|stats|summary|result|metrics|benchmark|backtest)/i;
+const REF_ROOT_README_RE = /^README(?:\.[^/]+)?\.md$/i;
 
-function classifyRefCategory(ext) {
-  if (REF_REPORT_EXTS.has(ext)) return 'report';
-  if (REF_DOC_EXTS.has(ext)) return 'doc';
-  if (REF_MEDIA_EXTS.has(ext)) return 'media';
-  return 'code';
+function classifyRefMetadata(relPath, ext) {
+  const normalizedRel = String(relPath || '').split(path.sep).join('/');
+  const segments = normalizedRel.split('/');
+  const baseName = segments[segments.length - 1] || '';
+  const isTest = REF_TEST_BASENAME_RE.test(baseName)
+    || segments.slice(0, -1).some((seg) => REF_TEST_SEGMENTS.has(seg.toLowerCase()));
+
+  let isConfig = false;
+  if (ext === '.json') {
+    const inConfigDir = (
+      /^(?:\.vscode|\.github|\.agents|config)\//.test(normalizedRel)
+      || /^tools\/[^/]+\/config\//.test(normalizedRel)
+    );
+    if (
+      REF_CONFIG_JSON_BASENAME_RES.some((re) => re.test(baseName))
+      || (inConfigDir && !REF_REPORT_JSON_HINT_RE.test(baseName))
+    ) {
+      isConfig = true;
+    }
+  }
+
+  let category = 'code';
+  if (!isConfig && REF_REPORT_EXTS.has(ext)) category = 'report';
+  else if (REF_DOC_EXTS.has(ext)) category = 'doc';
+  else if (REF_MEDIA_EXTS.has(ext)) category = 'media';
+
+  return { category, isTest, isConfig };
+}
+
+/**
+ * Computes deterministic reference priority tier (0 = P0 highest, 3 = P3 lowest, 4 = drop).
+ */
+export function computeRefPriorityTier({ clickable = false, category = 'code', isTest = false, isConfig = false } = {}) {
+  const isReportOrMedia = category === 'report' || category === 'media';
+  if (clickable && isReportOrMedia) return 0;
+  if ((!clickable && isReportOrMedia) || (clickable && category === 'doc')) return 1;
+  if (clickable && category === 'code' && !isTest && !isConfig) return 2;
+  if ((!clickable && category === 'doc') || (clickable && (isTest || isConfig))) return 3;
+  return 4;
 }
 
 function cleanRefCandidate(rawCandidate) {
@@ -670,13 +717,6 @@ export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxB
   if (segments.some((seg) => REF_IGNORED_SEGMENTS.has(seg))) {
     return { ok: false, reason: 'ignored_path' };
   }
-  if (
-    relPath === '.antigravity/bridge'
-    || relPath.startsWith('.antigravity/bridge/')
-    || relPath.startsWith('.antigravity/specs/latest-')
-  ) {
-    return { ok: false, reason: 'ignored_path' };
-  }
 
   const baseName = path.basename(relPath);
   const ext = path.extname(baseName).toLowerCase();
@@ -697,73 +737,225 @@ export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxB
     return { ok: false, reason: 'too_large' };
   }
 
+  const { category, isTest, isConfig } = classifyRefMetadata(relPath, ext);
   return {
     ok: true,
     relPath,
     realPath: realTarget,
     ext,
     sizeBytes: stat.size,
-    category: classifyRefCategory(ext),
+    category,
+    isTest,
+    isConfig,
   };
+}
+
+function normalizeExcludedRelSet(excludedRelPaths) {
+  const out = new Set();
+  if (!excludedRelPaths) return out;
+  for (const raw of excludedRelPaths) {
+    if (typeof raw !== 'string') continue;
+    const norm = raw.trim().replace(/\\/g, '/').replace(/^\.\//, '').replace(/^\/+/, '');
+    if (norm) out.add(norm);
+  }
+  return out;
+}
+
+function compareRankedRefs(a, b) {
+  if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+  if ((b.turnNumber ?? 0) !== (a.turnNumber ?? 0)) return (b.turnNumber ?? 0) - (a.turnNumber ?? 0);
+  if (Number(Boolean(b.clickable)) !== Number(Boolean(a.clickable))) {
+    return Number(Boolean(b.clickable)) - Number(Boolean(a.clickable));
+  }
+  if (Number(Boolean(b.isUserAt)) !== Number(Boolean(a.isUserAt))) {
+    return Number(Boolean(b.isUserAt)) - Number(Boolean(a.isUserAt));
+  }
+  if ((b.mentionOrder ?? 0) !== (a.mentionOrder ?? 0)) return (b.mentionOrder ?? 0) - (a.mentionOrder ?? 0);
+  return String(a.relPath || '').localeCompare(String(b.relPath || ''));
 }
 
 /**
  * Extracts and validates workspace file references from raw (pre-sanitization) turn text.
- * Supports Markdown links, bare `file://` URIs, inline backticks, and `@rel/path.ext` tokens.
+ * Strips fenced code blocks before scanning, distinguishes clickable links/@refs from
+ * unclickable inline backticks, drops unclickable code/test/config paths, and sorts by
+ * deterministic priority tier.
  */
-export function extractTurnFileReferences(rawText, { workspaceRoot = '', maxBytes = DEFAULT_REF_MAX_BYTES } = {}) {
+export function extractTurnFileReferences(
+  rawText,
+  {
+    workspaceRoot = '',
+    maxBytes = DEFAULT_REF_MAX_BYTES,
+    speaker = 'assistant',
+    excludedRelPaths = null,
+    baseOffset = 0,
+  } = {}
+) {
   if (!rawText || typeof rawText !== 'string' || !workspaceRoot) return [];
 
-  const candidates = [];
-  const pushCandidate = (value, index) => {
+  const excludedSet = normalizeExcludedRelSet(excludedRelPaths);
+  const strippedText = rawText.replace(/```[\s\S]*?```/g, (m) => ' '.repeat(m.length));
+
+  const hits = [];
+  const pushHit = (value, index, { clickable, isUserAt = false }) => {
     if (!value) return;
-    candidates.push({ value, index });
+    hits.push({ value, index, clickable: Boolean(clickable), isUserAt: Boolean(isUserAt) });
   };
 
-  for (const m of rawText.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
-    pushCandidate(m[1], m.index ?? 0);
+  // Source 1: clickable Markdown links, bare file:// URIs, and @rel/path.ext references
+  for (const m of strippedText.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+    pushHit(m[1], m.index ?? 0, { clickable: true, isUserAt: false });
   }
-  for (const m of rawText.matchAll(/file:\/\/\/[^\s)\]`"'<>]+/gi)) {
-    pushCandidate(m[0], m.index ?? 0);
+  for (const m of strippedText.matchAll(/file:\/\/\/[^\s)\]`"'<>]+/gi)) {
+    pushHit(m[0], m.index ?? 0, { clickable: true, isUserAt: false });
   }
-  for (const m of rawText.matchAll(/`([^`\r\n]{2,260})`/g)) {
+  for (const m of strippedText.matchAll(/(?:^|[\s(（:：,，、])@([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})(?=$|[\s)）.,;:!?，。；：])/gm)) {
+    pushHit(m[1], m.index ?? 0, { clickable: true, isUserAt: speaker === 'user' });
+  }
+
+  // Source 2: unclickable inline backtick paths (outside fenced code blocks)
+  for (const m of strippedText.matchAll(/`([^`\r\n]{2,260})`/g)) {
     const token = m[1].trim();
     if (!token || /\s/.test(token)) continue;
     if (/^file:\/\//i.test(token) || /\.[A-Za-z0-9]{1,12}(?:[#:]|$)/.test(token)) {
-      pushCandidate(token, m.index ?? 0);
+      pushHit(token, m.index ?? 0, { clickable: false, isUserAt: false });
     }
   }
-  for (const m of rawText.matchAll(/(?:^|[\s(（:：,，、])@([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})(?=$|[\s)）.,;:!?，。；：])/gm)) {
-    pushCandidate(m[1], m.index ?? 0);
-  }
-
-  candidates.sort((a, b) => a.index - b.index);
 
   const byRelPath = new Map();
-  let order = 0;
-  for (const cand of candidates) {
-    const checked = validateWorkspaceFileSandbox(workspaceRoot, cand.value, { maxBytes });
+  for (const hit of hits) {
+    const checked = validateWorkspaceFileSandbox(workspaceRoot, hit.value, { maxBytes });
     if (!checked.ok) continue;
-    if (!byRelPath.has(checked.relPath)) {
+    if (excludedSet.has(checked.relPath) || REF_ROOT_README_RE.test(checked.relPath)) continue;
+
+    const mentionOrder = (Number(baseOffset) || 0) + (Number(hit.index) || 0);
+    const prev = byRelPath.get(checked.relPath);
+    if (prev) {
+      prev.clickable = prev.clickable || hit.clickable;
+      prev.isUserAt = prev.isUserAt || hit.isUserAt;
+      prev.mentionOrder = Math.max(prev.mentionOrder, mentionOrder);
+    } else {
       byRelPath.set(checked.relPath, {
         relPath: checked.relPath,
         ext: checked.ext,
         sizeBytes: checked.sizeBytes,
         category: checked.category,
-        _order: order,
+        isTest: Boolean(checked.isTest),
+        isConfig: Boolean(checked.isConfig),
+        clickable: hit.clickable,
+        isUserAt: hit.isUserAt,
+        mentionOrder,
       });
-      order += 1;
+    }
+  }
+
+  const admitted = [];
+  for (const entry of byRelPath.values()) {
+    // Drop unclickable source/test/config inline-code noise
+    if (!entry.clickable && (entry.category === 'code' || entry.isTest || entry.isConfig)) {
+      continue;
+    }
+    const priorityTier = computeRefPriorityTier(entry);
+    if (priorityTier > 3) continue;
+    admitted.push({ ...entry, priorityTier, turnNumber: 0 });
+  }
+
+  return admitted
+    .sort(compareRankedRefs)
+    .map(({
+      relPath,
+      ext,
+      sizeBytes,
+      category,
+      clickable,
+      priorityTier,
+      isTest,
+      isConfig,
+      isUserAt,
+      mentionOrder,
+    }) => ({
+      relPath,
+      ext,
+      sizeBytes,
+      category,
+      clickable,
+      priorityTier,
+      isTest,
+      isConfig,
+      isUserAt,
+      mentionOrder,
+    }));
+}
+
+/**
+ * Aggregates and deterministically sorts referenced files across selected turns using
+ * the 4-tuple lexicographical model:
+ *   (priorityTier ASC, turnNumber DESC, clickable DESC, isUserAt DESC / mentionOrder DESC).
+ */
+export function rankReferencedFilesAcrossTurns(selectedTurns = []) {
+  if (!Array.isArray(selectedTurns) || selectedTurns.length === 0) return [];
+
+  const byRelPath = new Map();
+  for (const turn of selectedTurns) {
+    if (!turn) continue;
+    const tNum = Number(turn.turnNumber) || 0;
+    const refs = Array.isArray(turn.referencedFiles) ? turn.referencedFiles : [];
+    for (const ref of refs) {
+      if (!ref || !ref.relPath) continue;
+      const clickable = Boolean(ref.clickable);
+      const isUserAt = Boolean(ref.isUserAt);
+      const isTest = Boolean(ref.isTest);
+      const isConfig = Boolean(ref.isConfig);
+      const category = ref.category || 'code';
+      const mentionOrder = Number(ref.mentionOrder) || 0;
+
+      const prev = byRelPath.get(ref.relPath);
+      if (prev) {
+        if (tNum > prev.turnNumber) {
+          prev.turnNumber = tNum;
+          prev.mentionOrder = mentionOrder;
+        } else if (tNum === prev.turnNumber) {
+          prev.mentionOrder = Math.max(prev.mentionOrder, mentionOrder);
+        }
+        if (tNum > 0 && !prev.turnNumbers.includes(tNum)) {
+          prev.turnNumbers.push(tNum);
+        }
+        prev.clickable = prev.clickable || clickable;
+        prev.isUserAt = prev.isUserAt || isUserAt;
+        prev.isTest = prev.isTest || isTest;
+        prev.isConfig = prev.isConfig || isConfig;
+        prev.priorityTier = computeRefPriorityTier({
+          clickable: prev.clickable,
+          category: prev.category,
+          isTest: prev.isTest,
+          isConfig: prev.isConfig,
+        });
+      } else {
+        const priorityTier = computeRefPriorityTier({ clickable, category, isTest, isConfig });
+        if (priorityTier > 3) continue;
+        byRelPath.set(ref.relPath, {
+          relPath: ref.relPath,
+          ext: ref.ext || '',
+          sizeBytes: Number(ref.sizeBytes) || 0,
+          category,
+          clickable,
+          priorityTier,
+          isTest,
+          isConfig,
+          isUserAt,
+          mentionOrder,
+          turnNumber: tNum,
+          turnNumbers: tNum > 0 ? [tNum] : [],
+        });
+      }
     }
   }
 
   return Array.from(byRelPath.values())
-    .sort((a, b) => {
-      const pa = REF_CATEGORY_PRIORITY[a.category] ?? 9;
-      const pb = REF_CATEGORY_PRIORITY[b.category] ?? 9;
-      if (pa !== pb) return pa - pb;
-      return a._order - b._order;
-    })
-    .map(({ relPath, ext, sizeBytes, category }) => ({ relPath, ext, sizeBytes, category }));
+    .map((item) => ({
+      ...item,
+      turnNumbers: item.turnNumbers.slice().sort((a, b) => b - a),
+    }))
+    .sort(compareRankedRefs);
 }
 
 function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 65536, keepCodeBlocks = false, collectRawText = false } = {}) {
@@ -999,9 +1191,49 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
       ? `${cleanPreviewRaw.slice(0, 119)}…`
       : cleanPreviewRaw;
 
-    const referencedFiles = workspaceRoot
-      ? extractTurnFileReferences(`${turn.rawAssistant || ''}\n${turn.rawUser || ''}`, { workspaceRoot })
-      : [];
+    let referencedFiles = [];
+    if (workspaceRoot) {
+      const rawUser = turn.rawUser || '';
+      const rawAssistant = turn.rawAssistant || '';
+      const excludedRelPaths = options.excludedRelPaths || null;
+      const userRefs = extractTurnFileReferences(rawUser, {
+        workspaceRoot,
+        speaker: 'user',
+        excludedRelPaths,
+        baseOffset: 0,
+      });
+      const assistantRefs = extractTurnFileReferences(rawAssistant, {
+        workspaceRoot,
+        speaker: 'assistant',
+        excludedRelPaths,
+        baseOffset: rawUser.length + 1,
+      });
+      referencedFiles = rankReferencedFilesAcrossTurns([
+        { turnNumber: idx + 1, referencedFiles: [...userRefs, ...assistantRefs] },
+      ]).map(({
+        relPath,
+        ext,
+        sizeBytes,
+        category,
+        clickable,
+        priorityTier,
+        isTest,
+        isConfig,
+        isUserAt,
+        mentionOrder,
+      }) => ({
+        relPath,
+        ext,
+        sizeBytes,
+        category,
+        clickable,
+        priorityTier,
+        isTest,
+        isConfig,
+        isUserAt,
+        mentionOrder,
+      }));
+    }
 
     return {
       id: turn.id,

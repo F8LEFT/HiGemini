@@ -249,7 +249,10 @@ test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, 
   assert.ok(codeOnly.includes('renderWsRefSection'), 'hud.js must render @ 项目 referenced-files section');
   assert.ok(codeOnly.includes('ag-tp-ref-bar'), 'hud.js must render expanded turn reference chips');
   assert.ok(codeOnly.includes('单次最多附带 10 个附件'), 'hud.js must enforce 10-attachment toast cap');
+  assert.ok(codeOnly.includes('computeHudRefPriorityTier'), 'hud.js must mirror 4-tuple priority tier computation');
+  assert.ok(codeOnly.includes('data-compact') && codeOnly.includes('data-clickable'), 'hud.js must gate compact P2 quick-bar and clickable indicators');
   assert.ok(css.includes('.ag-ref-bar') && css.includes('.ag-ws-ref-section') && css.includes('.ag-file-chip.ref-file'), 'hud.css must style quick-attach surfaces');
+  assert.ok(css.includes('.ag-ref-bar[data-compact="true"]') && css.includes('.ag-ws-ref-src'), 'hud.css must style compact P2 quick-bar and clickable source badges');
   execFileSync(process.execPath, ['--check', jsPath]);
 });
 

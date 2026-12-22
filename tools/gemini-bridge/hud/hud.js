@@ -145,6 +145,7 @@
   const toolCanvasBtn = $('ag-tool-canvas');
   const toolResearchBtn = $('ag-tool-research');
   const refBar = $('ag-ref-bar');
+  const refBarLabel = refBar ? refBar.querySelector('.ag-ref-bar-label') : null;
   const refBarChips = $('ag-ref-bar-chips');
   const refMoreBtn = $('ag-ref-more-btn');
   const promptInput = $('ag-prompt-input');
@@ -158,6 +159,7 @@
   const wsSddRisk = $('ag-ws-sdd-risk');
   const wsSddBundleRow = $('ag-ws-sdd-bundle-row');
   const wsRefSection = $('ag-ws-ref-section');
+  const wsRefTitle = $('ag-ws-ref-title');
   const wsRefList = $('ag-ws-ref-list');
   const gitDiffCheck = $('ag-git-diff-check');
   const wsSearchInput = $('ag-ws-search');
@@ -812,7 +814,14 @@
       + activeContextNoteSlot();
   }
 
-  const REF_CAT_PRIORITY = { report: 0, doc: 1, media: 2, code: 3 };
+  function computeHudRefPriorityTier({ clickable = false, category = 'code', isTest = false, isConfig = false } = {}) {
+    const isReportOrMedia = category === 'report' || category === 'media';
+    if (clickable && isReportOrMedia) return 0;
+    if ((!clickable && isReportOrMedia) || (clickable && category === 'doc')) return 1;
+    if (clickable && category === 'code' && !isTest && !isConfig) return 2;
+    if ((!clickable && category === 'doc') || (clickable && (isTest || isConfig))) return 3;
+    return 4;
+  }
 
   function getSelectedTurnReferencedFiles() {
     if (!includeContext || !includeContext.checked) return [];
@@ -821,44 +830,72 @@
       return [];
     }
     const byRel = new Map();
-    let order = 0;
     for (const turn of state.turnCandidates) {
       if (!turn || !selectedSet.has(turn.id)) continue;
+      const tNum = Number(turn.turnNumber) || 0;
       const refs = Array.isArray(turn.referencedFiles) ? turn.referencedFiles : [];
       for (const ref of refs) {
         if (!ref || !ref.relPath) continue;
+        const clickable = Boolean(ref.clickable);
+        const isUserAt = Boolean(ref.isUserAt);
+        const isTest = Boolean(ref.isTest);
+        const isConfig = Boolean(ref.isConfig);
+        const category = ref.category || 'code';
+        const mentionOrder = Number(ref.mentionOrder) || 0;
         const existing = byRel.get(ref.relPath);
         if (existing) {
-          if (turn.turnNumber != null && !existing.turnNumbers.includes(turn.turnNumber)) {
-            existing.turnNumbers.push(turn.turnNumber);
+          if (tNum > existing.turnNumber) {
+            existing.turnNumber = tNum;
+            existing.mentionOrder = mentionOrder;
+          } else if (tNum === existing.turnNumber) {
+            existing.mentionOrder = Math.max(existing.mentionOrder, mentionOrder);
           }
+          if (tNum > 0 && !existing.turnNumbers.includes(tNum)) {
+            existing.turnNumbers.push(tNum);
+          }
+          existing.clickable = existing.clickable || clickable;
+          existing.isUserAt = existing.isUserAt || isUserAt;
+          existing.isTest = existing.isTest || isTest;
+          existing.isConfig = existing.isConfig || isConfig;
+          existing.priorityTier = computeHudRefPriorityTier({
+            clickable: existing.clickable,
+            category: existing.category,
+            isTest: existing.isTest,
+            isConfig: existing.isConfig,
+          });
         } else {
+          const priorityTier = computeHudRefPriorityTier({ clickable, category, isTest, isConfig });
+          if (priorityTier > 3) continue;
           byRel.set(ref.relPath, {
             relPath: ref.relPath,
             ext: ref.ext || '',
             sizeBytes: Number(ref.sizeBytes) || 0,
-            category: ref.category || 'code',
-            turnNumbers: turn.turnNumber != null ? [turn.turnNumber] : [],
-            _order: order,
+            category,
+            clickable,
+            priorityTier,
+            isTest,
+            isConfig,
+            isUserAt,
+            mentionOrder,
+            turnNumber: tNum,
+            turnNumbers: tNum > 0 ? [tNum] : [],
           });
-          order += 1;
         }
       }
     }
     return Array.from(byRel.values())
+      .map((item) => ({
+        ...item,
+        turnNumbers: item.turnNumbers.slice().sort((a, b) => b - a),
+      }))
       .sort((a, b) => {
-        const pa = REF_CAT_PRIORITY[a.category] !== undefined ? REF_CAT_PRIORITY[a.category] : 9;
-        const pb = REF_CAT_PRIORITY[b.category] !== undefined ? REF_CAT_PRIORITY[b.category] : 9;
-        if (pa !== pb) return pa - pb;
-        return a._order - b._order;
-      })
-      .map(({ relPath, ext, sizeBytes, category, turnNumbers }) => ({
-        relPath,
-        ext,
-        sizeBytes,
-        category,
-        turnNumbers,
-      }));
+        if (a.priorityTier !== b.priorityTier) return a.priorityTier - b.priorityTier;
+        if (b.turnNumber !== a.turnNumber) return b.turnNumber - a.turnNumber;
+        if (Number(b.clickable) !== Number(a.clickable)) return Number(b.clickable) - Number(a.clickable);
+        if (Number(b.isUserAt) !== Number(a.isUserAt)) return Number(b.isUserAt) - Number(a.isUserAt);
+        if (b.mentionOrder !== a.mentionOrder) return b.mentionOrder - a.mentionOrder;
+        return String(a.relPath).localeCompare(String(b.relPath));
+      });
   }
 
   function toggleRefAttachment(item) {
@@ -891,6 +928,8 @@
     btn.setAttribute('data-selected', String(selected));
     btn.setAttribute('aria-pressed', String(selected));
     btn.setAttribute('data-rel-path', item.relPath);
+    btn.setAttribute('data-clickable', String(Boolean(item.clickable)));
+    btn.setAttribute('data-tier', String(item.priorityTier !== undefined ? item.priorityTier : 3));
 
     const markSpan = document.createElement('span');
     markSpan.textContent = selected ? '✓' : '+';
@@ -930,24 +969,48 @@
     const allRefs = getSelectedTurnReferencedFiles();
     if (!includeContext.checked || allRefs.length === 0) {
       refBar.hidden = true;
+      refBar.setAttribute('data-compact', 'false');
+      if (refBarLabel) refBarLabel.hidden = false;
       refMoreBtn.hidden = true;
       return;
     }
 
-    const highPriority = allRefs.filter((r) => r.category !== 'code');
-    const inlineItems = (highPriority.length > 0 ? highPriority : allRefs).slice(0, 3);
-    for (const item of inlineItems) {
-      refBarChips.appendChild(createRefChipButton(item, { includeSize: false }));
+    const highValue = allRefs.filter((r) => (r.priorityTier !== undefined ? r.priorityTier : 3) <= 1);
+    const p2Sources = allRefs.filter((r) => r.priorityTier === 2);
+
+    // Case A: P0/P1 reports, media, or clickable docs -> inline up to 3 chips
+    if (highValue.length > 0) {
+      refBar.setAttribute('data-compact', 'false');
+      if (refBarLabel) refBarLabel.hidden = false;
+      const inlineItems = highValue.slice(0, 3);
+      for (const item of inlineItems) {
+        refBarChips.appendChild(createRefChipButton(item, { includeSize: false }));
+      }
+      if (allRefs.length > inlineItems.length) {
+        refMoreBtn.textContent = `全部 ${allRefs.length} 项 ▸`;
+        refMoreBtn.hidden = false;
+      } else {
+        refMoreBtn.hidden = true;
+      }
+      refBar.hidden = false;
+      return;
     }
 
-    const hasMore = allRefs.length > inlineItems.length;
-    if (hasMore) {
-      refMoreBtn.textContent = `全部 ${allRefs.length} 项 ▸`;
+    // Case B: only clickable P2 source files (no P0/P1 reports/docs) -> compact link trigger only
+    if (p2Sources.length > 0) {
+      refBar.setAttribute('data-compact', 'true');
+      if (refBarLabel) refBarLabel.hidden = true;
+      refMoreBtn.textContent = `🔗 日志提及 ${allRefs.length} 个关联源码 ▸`;
       refMoreBtn.hidden = false;
-    } else {
-      refMoreBtn.hidden = true;
+      refBar.hidden = false;
+      return;
     }
-    refBar.hidden = false;
+
+    // Case C: only P3 secondary items -> hide quick bar completely
+    refBar.setAttribute('data-compact', 'false');
+    if (refBarLabel) refBarLabel.hidden = false;
+    refMoreBtn.hidden = true;
+    refBar.hidden = true;
   }
 
   function renderWsRefSection() {
@@ -958,9 +1021,14 @@
       wsRefSection.hidden = true;
       return;
     }
-    for (const item of allRefs) {
+    if (wsRefTitle) {
+      wsRefTitle.textContent = `🔗 选中日志提及的文件（独立附件 · ${allRefs.length}）`;
+    }
+    const visibleRefs = allRefs.slice(0, 12);
+    for (const item of visibleRefs) {
       const row = document.createElement('label');
       row.className = 'ag-ws-file-item ag-ws-ref-item';
+      row.setAttribute('data-clickable', String(Boolean(item.clickable)));
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.checked = state.selectedRefAttachments.has(item.relPath);
@@ -986,6 +1054,13 @@
       row.appendChild(cb);
       row.appendChild(iconSpan);
       row.appendChild(pSpan);
+
+      const srcBadge = document.createElement('span');
+      srcBadge.className = 'ag-ws-ref-src';
+      srcBadge.setAttribute('data-clickable', String(Boolean(item.clickable)));
+      srcBadge.textContent = item.clickable ? '🔗' : '反引号';
+      srcBadge.title = item.clickable ? '日志中可点击链接或 @ 引用' : '正文中反引号提及的数据/文档';
+      row.appendChild(srcBadge);
 
       if (Array.isArray(item.turnNumbers) && item.turnNumbers.length > 0) {
         const turnBadge = document.createElement('span');
@@ -1678,7 +1753,7 @@
           refLabel.className = 'ag-tp-ref-label';
           refLabel.textContent = '📎 本轮提及:';
           refRow.appendChild(refLabel);
-          for (const ref of item.referencedFiles) {
+          for (const ref of item.referencedFiles.slice(0, 6)) {
             refRow.appendChild(createRefChipButton({
               ...ref,
               turnNumbers: item.turnNumber != null ? [item.turnNumber] : [],

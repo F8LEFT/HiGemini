@@ -620,6 +620,19 @@ export async function startBridge(options = {}) {
         return { summary: '', turnCount: 0, candidates: [], contextAsFileThreshold };
       }
       const loadedSdd = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: false });
+      const excludedRelPaths = [];
+      if (loadedSdd.initialized && loadedSdd.manifest?.contextBundles) {
+        const seenExcluded = new Set();
+        for (const bundleEntry of Object.values(loadedSdd.manifest.contextBundles)) {
+          const files = Array.isArray(bundleEntry?.files) ? bundleEntry.files : [];
+          for (const rel of files) {
+            if (typeof rel === 'string' && rel.trim() && !seenExcluded.has(rel.trim())) {
+              seenExcluded.add(rel.trim());
+              excludedRelPaths.push(rel.trim());
+            }
+          }
+        }
+      }
       const parserOpts = {
         transcriptConfig: config.transcript,
         intentModeId: data?.intentModeId || 'planning',
@@ -630,6 +643,7 @@ export async function startBridge(options = {}) {
         ...parserOpts,
         maxCandidates,
         workspaceRoot: targetWsRoot,
+        excludedRelPaths,
       });
       const turns = selectedTurnIds !== null
         ? readRecentTurns(resolved.transcriptPath, selectedTurnIds.length, { ...parserOpts, selectedTurnIds })
