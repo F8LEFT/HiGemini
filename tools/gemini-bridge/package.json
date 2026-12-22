@@ -1,6 +1,6 @@
 {
   "name": "antigravity-gemini-bridge",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Dual-mode adaptive CDP bridge with In-Page Shadow DOM HUD and native Antigravity 2.0 MCP App console.",
   "type": "module",
   "bin": {
