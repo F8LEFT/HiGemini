@@ -530,6 +530,8 @@ export function migrateWorkspaceBindingsToGlobal(workspaceRoot) {
         transcriptPath: item.transcriptPath || '',
         workspaceRoot: item.workspaceRoot || '',
         sendCount: item.sendCount || 0,
+        lastSentPreset: item.lastSentPreset ?? null,
+        sentBundleKeys: normalizeSentBundleKeys(item.sentBundleKeys),
         updatedAt: item.updatedAt || 0,
       };
     }
@@ -541,12 +543,17 @@ export function migrateWorkspaceBindingsToGlobal(workspaceRoot) {
       if (!prevGlobal || (winner.sendCount || 0) > (prevGlobal.sendCount || 0) || (winner.updatedAt || 0) > (prevGlobal.updatedAt || 0)) {
         migratedBindings += 1;
       }
+      const mergedSentBundleKeys = normalizeSentBundleKeys(
+        list.flatMap((entry) => entry.sentBundleKeys || [])
+      );
       nextGlobal[winner.conversationId] = {
         url: winner.url,
         chatId: winner.chatId,
         transcriptPath: winner.transcriptPath || '',
         workspaceRoot: winner.workspaceRoot || '',
         sendCount: winner.sendCount || 0,
+        lastSentPreset: winner.lastSentPreset ?? null,
+        sentBundleKeys: mergedSentBundleKeys,
         updatedAt: winner.updatedAt || 0,
       };
     }

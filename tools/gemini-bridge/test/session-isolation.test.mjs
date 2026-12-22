@@ -178,3 +178,51 @@ test('extractConversationIdFromAntigravityUrl, extractWorkspaceNameFromAntigravi
     await new Promise((resolve) => server.close(resolve));
   }
 });
+
+test('migrateWorkspaceBindingsToGlobal preserves lastSentPreset and unions sentBundleKeys across restarts', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-iso-migrate-bundles-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const globalDir = path.join(tmpRoot, 'global');
+  const ws = path.join(tmpRoot, 'ws');
+  process.env.HI_GEMINI_GLOBAL_DIR = globalDir;
+
+  try {
+    const urlWithChat = 'https://gemini.google.com/app/chatKeepBundles1';
+    setGlobalSessionBinding('conv-global', urlWithChat, {
+      sendCount: 3,
+      lastSentPreset: 'planning',
+      sentBundleKeys: ['specTemplates', 'constitution'],
+      updatedAt: 2000,
+    });
+    // Legacy workspace entry sharing the same chatId carries an extra bundle key
+    setSessionBinding(ws, 'conv-legacy', urlWithChat, {
+      sendCount: 1,
+      lastSentPreset: 'architecture',
+      sentBundleKeys: ['design', 'specTemplates'],
+      updatedAt: 1000,
+    });
+    // Entry without chatId must also retain its fields
+    setGlobalSessionBinding('conv-no-chat', 'https://gemini.google.com/app', {
+      sendCount: 1,
+      lastSentPreset: 'ui_review',
+      sentBundleKeys: ['specTemplates'],
+      updatedAt: 1500,
+    });
+
+    migrateWorkspaceBindingsToGlobal(ws);
+
+    const winner = getGlobalSessionBinding('conv-global');
+    assert.ok(winner);
+    assert.equal(winner.lastSentPreset, 'planning');
+    assert.deepEqual(winner.sentBundleKeys, ['specTemplates', 'constitution', 'design']);
+
+    const noChat = getGlobalSessionBinding('conv-no-chat');
+    assert.ok(noChat);
+    assert.equal(noChat.lastSentPreset, 'ui_review');
+    assert.deepEqual(noChat.sentBundleKeys, ['specTemplates']);
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
