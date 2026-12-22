@@ -101,6 +101,13 @@
       <div class="ag-tp-list" id="ag-tp-list"></div>
     </div>
 
+    <!-- 输入区日志提及文件快捷推荐条（无关联文件或未附带日志时自动隐藏） -->
+    <div class="ag-ref-bar" id="ag-ref-bar" hidden="hidden" role="region" aria-label="日志提及的工作区文件">
+      <span class="ag-ref-bar-label">🔗 日志提及:</span>
+      <div class="ag-ref-bar-chips" id="ag-ref-bar-chips"></div>
+      <button type="button" class="ag-ref-more-btn" id="ag-ref-more-btn" hidden="hidden">全部 0 项 ▸</button>
+    </div>
+
     <!-- 第 2 层：自动长高输入框（支持 ⌘V 直贴截图） -->
     <textarea id="ag-prompt-input" class="ag-textarea" rows="3" placeholder="输入本次需求、架构问题或走查要点…（支持 ⌘V 直贴截图，⌘↵ 发送，Esc 收起）"></textarea>
 
@@ -122,6 +129,10 @@
             <div class="ag-ws-sdd-bundles" id="ag-ws-sdd-bundles" hidden="hidden">
               <div class="ag-ws-sdd-risk" id="ag-ws-sdd-risk" hidden="hidden"></div>
               <div class="ag-ws-sdd-bundle-row" id="ag-ws-sdd-bundle-row"></div>
+            </div>
+            <div class="ag-ws-ref-section" id="ag-ws-ref-section" hidden="hidden">
+              <div class="ag-ws-ref-title" id="ag-ws-ref-title">🔗 选中日志提及的文件（独立附件）</div>
+              <div class="ag-ws-ref-list" id="ag-ws-ref-list"></div>
             </div>
             <label class="ag-ws-diff-row">
               <input type="checkbox" id="ag-git-diff-check" />

@@ -1081,6 +1081,135 @@
   border-color: var(--ag-accent);
 }
 
+/* Input-area referenced workspace files quick bar */
+.ag-ref-bar {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 2px 0;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.ag-ref-bar[hidden] {
+  display: none;
+}
+
+.ag-ref-bar-label {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--ag-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.ag-ref-bar-chips {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  flex: 1;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.ag-ref-bar-chips::-webkit-scrollbar {
+  display: none;
+}
+
+.ag-ref-chip {
+  appearance: none;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-surface);
+  color: var(--ag-text);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 500;
+  height: 22px;
+  max-width: 170px;
+  padding: 0 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.ag-ref-chip:hover {
+  background: var(--ag-surface-hover);
+  border-color: var(--ag-accent);
+}
+
+.ag-ref-chip[data-selected="true"] {
+  background: var(--ag-accent-soft);
+  border-color: var(--ag-accent);
+  color: var(--ag-accent);
+  font-weight: 600;
+}
+
+.ag-ref-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 112px;
+}
+
+.ag-ref-chip-size {
+  font-size: 9.5px;
+  color: var(--ag-muted);
+  flex-shrink: 0;
+}
+
+.ag-ref-chip[data-selected="true"] .ag-ref-chip-size {
+  color: var(--ag-accent);
+  opacity: 0.85;
+}
+
+.ag-ref-more-btn {
+  appearance: none;
+  border: 1px dashed var(--ag-border);
+  background: transparent;
+  color: var(--ag-muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.ag-ref-more-btn:hover {
+  background: var(--ag-accent-soft);
+  border-color: var(--ag-accent);
+  color: var(--ag-accent);
+}
+
+.ag-ref-more-btn[hidden] {
+  display: none;
+}
+
+.ag-tp-ref-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-bottom: 5px;
+}
+
+.ag-tp-ref-label {
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--ag-muted);
+  white-space: nowrap;
+}
+
 /* Layer 2: Auto-growing textarea */
 .ag-textarea {
   width: 100%;
@@ -1237,6 +1366,19 @@
   background: rgba(99, 102, 241, 0.22);
   border-color: rgba(129, 140, 248, 0.45);
   color: #c7d2fe;
+}
+
+.ag-file-chip.ref-file {
+  background: rgba(13, 148, 136, 0.12);
+  border-color: rgba(13, 148, 136, 0.42);
+  color: #0f766e;
+  font-weight: 600;
+}
+
+.ag-shell[data-theme="dark"] .ag-file-chip.ref-file {
+  background: rgba(20, 184, 166, 0.2);
+  border-color: rgba(45, 212, 191, 0.45);
+  color: #99f6e4;
 }
 
 .ag-file-chip-name {
@@ -1456,6 +1598,65 @@
 
 .ag-ws-popover[hidden] {
   display: none;
+}
+
+.ag-ws-ref-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 7px;
+  border-radius: 8px;
+  background: rgba(13, 148, 136, 0.08);
+  border: 1px solid rgba(13, 148, 136, 0.28);
+  flex-shrink: 0;
+}
+
+.ag-shell[data-theme="dark"] .ag-ws-ref-section {
+  background: rgba(20, 184, 166, 0.12);
+  border-color: rgba(45, 212, 191, 0.32);
+}
+
+.ag-ws-ref-section[hidden] {
+  display: none;
+}
+
+.ag-ws-ref-title {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #0f766e;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ag-shell[data-theme="dark"] .ag-ws-ref-title {
+  color: #5eead4;
+}
+
+.ag-ws-ref-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: 110px;
+  overflow-y: auto;
+}
+
+.ag-ws-ref-icon {
+  flex-shrink: 0;
+  font-size: 11px;
+  line-height: 1;
+}
+
+.ag-ws-ref-turn {
+  flex-shrink: 0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 0 4px;
+  line-height: 15px;
+  border-radius: 4px;
+  background: var(--ag-surface);
+  color: var(--ag-muted);
 }
 
 .ag-ws-diff-row {

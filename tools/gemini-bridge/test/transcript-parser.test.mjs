@@ -6,6 +6,7 @@ import path from 'node:path';
 import {
   classifyTurnTag,
   extractHandoffTopic,
+  extractTurnFileReferences,
   formatTurnsForPrompt,
   listRecentTurnCandidates,
   parseTranscriptRecord,
@@ -14,6 +15,7 @@ import {
   sanitizeMessageText,
   truncateHeadTail,
   truncateMarkdownAware,
+  validateWorkspaceFileSandbox,
 } from '../src/transcript-parser.mjs';
 
 test('parseTranscriptRecord extracts USER_REQUEST and strips metadata', () => {
@@ -458,4 +460,113 @@ test('classifyTurnTag prioritizes debug over gate and protects red-line/escalati
     monitoredKeywords: keywords,
   });
   assert.deepEqual(normalCommit, { tag: { type: 'commit', label: '提交' }, isTrivial: true });
+});
+
+test('extractTurnFileReferences parses raw links/backticks/@refs, enforces Fail-Closed sandbox, and prioritizes reports over code', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-refs-ws-'));
+  const tmpOutside = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-refs-out-'));
+  try {
+    const reportsDir = path.join(tmpWs, 'reports');
+    const docsDir = path.join(tmpWs, 'docs');
+    const chartsDir = path.join(tmpWs, 'charts');
+    const srcDir = path.join(tmpWs, 'src');
+    const nodeModulesDir = path.join(tmpWs, 'node_modules', 'pkg');
+    const specsDir = path.join(tmpWs, '.antigravity', 'specs');
+    for (const d of [reportsDir, docsDir, chartsDir, srcDir, nodeModulesDir, specsDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+
+    const csvPath = path.join(reportsDir, 'q4-stats.csv');
+    const mdPath = path.join(docsDir, 'perf-report.md');
+    const pngPath = path.join(chartsDir, 'plot.png');
+    const txtPath = path.join(docsDir, 'notes.txt');
+    const codePath = path.join(srcDir, 'worker.mjs');
+    const envPath = path.join(tmpWs, '.env');
+    const envLocalPath = path.join(tmpWs, '.env.local');
+    const keyPath = path.join(tmpWs, 'id_rsa');
+    const secretPath = path.join(tmpWs, 'secrets.json');
+    const nmPath = path.join(nodeModulesDir, 'index.js');
+    const latestSpecPath = path.join(specsDir, 'latest-spec.md');
+    const bigPath = path.join(reportsDir, 'huge.csv');
+    const outsidePath = path.join(tmpOutside, 'external.csv');
+    const escapeLinkPath = path.join(reportsDir, 'escape-link.csv');
+
+    fs.writeFileSync(csvPath, 'col,val\na,1\n', 'utf8');
+    fs.writeFileSync(mdPath, '# Perf Report\n', 'utf8');
+    fs.writeFileSync(pngPath, Buffer.from([137, 80, 78, 71]));
+    fs.writeFileSync(txtPath, 'notes\n', 'utf8');
+    fs.writeFileSync(codePath, 'export const x = 1;\n', 'utf8');
+    fs.writeFileSync(envPath, 'SECRET=1\n', 'utf8');
+    fs.writeFileSync(envLocalPath, 'SECRET=2\n', 'utf8');
+    fs.writeFileSync(keyPath, 'PRIVATE KEY\n', 'utf8');
+    fs.writeFileSync(secretPath, '{"token":"x"}\n', 'utf8');
+    fs.writeFileSync(nmPath, 'module.exports = {};\n', 'utf8');
+    fs.writeFileSync(latestSpecPath, '# latest\n', 'utf8');
+    fs.writeFileSync(bigPath, '0123456789abcdef0123456789abcdef', 'utf8');
+    fs.writeFileSync(outsidePath, 'secret,1\n', 'utf8');
+    fs.symlinkSync(outsidePath, escapeLinkPath);
+
+    const rawText = [
+      '先看了代码 `src/worker.mjs`，随后导出报告：',
+      `- [stats](file://${csvPath}#L10-L25)`,
+      `- [summary](docs/perf-report.md#L1-L5)`,
+      '- 图表：`charts/plot.png`，备注：@docs/notes.txt',
+      `- 越界绝对路径：[ext](file://${outsidePath})`,
+      '- 越界相对路径：`../' + path.basename(tmpOutside) + '/external.csv`',
+      '- 符号链接逃逸：`reports/escape-link.csv`',
+      '- 敏感文件：`.env` `.env.local` `id_rsa` `secrets.json`',
+      '- 忽略与桥接产物：`node_modules/pkg/index.js` `.antigravity/specs/latest-spec.md`',
+      '- 目录：`reports`',
+      '- 不存在：`reports/missing.csv`',
+    ].join('\n');
+
+    const refs = extractTurnFileReferences(rawText, { workspaceRoot: tmpWs });
+    assert.deepEqual(
+      refs.map((r) => ({ relPath: r.relPath, category: r.category })),
+      [
+        { relPath: 'reports/q4-stats.csv', category: 'report' },
+        { relPath: 'docs/perf-report.md', category: 'doc' },
+        { relPath: 'docs/notes.txt', category: 'doc' },
+        { relPath: 'charts/plot.png', category: 'media' },
+        { relPath: 'src/worker.mjs', category: 'code' },
+      ]
+    );
+    assert.ok(refs.every((r) => r.sizeBytes > 0 && r.ext.startsWith('.')));
+
+    // Oversized rejection via maxBytes
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'reports/huge.csv', { maxBytes: 16 }).reason, 'too_large');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'reports/huge.csv', { maxBytes: 64 }).ok, true);
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'reports').reason, 'not_a_file');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'reports/escape-link.csv').reason, 'outside_workspace');
+
+    // listRecentTurnCandidates extracts BEFORE context-sanitizer strips file:// URIs
+    const transcriptPath = path.join(tmpWs, 'transcript.jsonl');
+    const records = [
+      {
+        step_index: 1,
+        source: 'USER_EXPLICIT',
+        type: 'USER_INPUT',
+        content: '<USER_REQUEST>帮我统计一下数据并看看 @docs/notes.txt</USER_REQUEST>',
+      },
+      {
+        step_index: 2,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        response: `已完成统计，详见 [stats.csv](file://${csvPath}#L1-L20) 与 \`src/worker.mjs\`。`,
+      },
+    ];
+    fs.writeFileSync(transcriptPath, records.map((r) => JSON.stringify(r)).join('\n') + '\n', 'utf8');
+
+    const candidates = listRecentTurnCandidates(transcriptPath, { workspaceRoot: tmpWs, maxCandidates: 5 });
+    assert.equal(candidates.length, 1);
+    assert.ok(!candidates[0].sanitizedFullText.includes('file://'), 'Sanitized preview must still strip file:// URIs');
+    assert.equal(candidates[0].rawAssistant, undefined, 'rawAssistant must not leak into candidate payload');
+    assert.deepEqual(
+      candidates[0].referencedFiles.map((r) => r.relPath),
+      ['reports/q4-stats.csv', 'docs/notes.txt', 'src/worker.mjs']
+    );
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpOutside, { recursive: true, force: true });
+  }
 });

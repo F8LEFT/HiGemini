@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -1159,5 +1159,181 @@ test('ensureDeepResearchPanelReady handles already_open, auto-opens completed ca
     globalThis.document = prevDoc;
     globalThis.window = prevWin;
     globalThis.getComputedStyle = prevGetComputedStyle;
+  }
+});
+
+
+test('resolveSafeWorkspaceAttachments validates sandbox, splits media vs docs (SVG on doc channel), and rejects restricted files', () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-safe-att-ws-'));
+  const tmpOut = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-safe-att-out-'));
+  try {
+    const csvFile = path.join(tmpWs, 'stats.csv');
+    const mdFile = path.join(tmpWs, 'report.md');
+    const pngFile = path.join(tmpWs, 'chart.png');
+    const svgFile = path.join(tmpWs, 'diagram.svg');
+    const envFile = path.join(tmpWs, '.env');
+    const bigFile = path.join(tmpWs, 'big.csv');
+    const outFile = path.join(tmpOut, 'outside.csv');
+
+    fs.writeFileSync(csvFile, 'a,b\n1,2\n', 'utf8');
+    fs.writeFileSync(mdFile, '# Report\n', 'utf8');
+    fs.writeFileSync(pngFile, Buffer.from([137, 80, 78, 71]));
+    fs.writeFileSync(svgFile, '<svg xmlns="http://www.w3.org/2000/svg"></svg>', 'utf8');
+    fs.writeFileSync(envFile, 'TOKEN=abc\n', 'utf8');
+    fs.writeFileSync(bigFile, 'x'.repeat(64), 'utf8');
+    fs.writeFileSync(outFile, 'ext\n', 'utf8');
+
+    const resolved = resolveSafeWorkspaceAttachments(tmpWs, [
+      'stats.csv',
+      './stats.csv',
+      'report.md',
+      'chart.png',
+      'diagram.svg',
+    ]);
+    assert.equal(resolved.length, 4, 'Duplicate stats.csv must be deduplicated');
+    assert.equal(resolved.find((r) => r.relPath === 'stats.csv')?.isMedia, false);
+    assert.equal(resolved.find((r) => r.relPath === 'report.md')?.isMedia, false);
+    assert.equal(resolved.find((r) => r.relPath === 'chart.png')?.isMedia, true);
+    assert.equal(resolved.find((r) => r.relPath === 'chart.png')?.isImage, true);
+    assert.equal(resolved.find((r) => r.relPath === 'diagram.svg')?.isMedia, false, 'SVG must stay on doc channel');
+
+    assert.throws(() => resolveSafeWorkspaceAttachments(tmpWs, ['../outside.csv']), /不允许附带/);
+    assert.throws(() => resolveSafeWorkspaceAttachments(tmpWs, [outFile]), /不允许附带/);
+    assert.throws(() => resolveSafeWorkspaceAttachments(tmpWs, ['.env']), /不允许附带/);
+    assert.throws(() => resolveSafeWorkspaceAttachments(tmpWs, ['missing.csv']), /不存在/);
+    assert.throws(() => resolveSafeWorkspaceAttachments(tmpWs, ['big.csv'], { maxBytes: 32 }), /超过 20MB/);
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpOut, { recursive: true, force: true });
+  }
+});
+
+test('sendToGemini uploads workspaceAttachmentPaths via setInputFiles and enforces 10-attachment slot cap', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-send-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-send-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const csvPath = path.join(tmpWs, 'q4-stats.csv');
+    const pngPath = path.join(tmpWs, 'chart.png');
+    fs.writeFileSync(csvPath, 'a,b\n1,2\n', 'utf8');
+    fs.writeFileSync(pngPath, Buffer.from([137, 80, 78, 71]));
+
+    const transcriptPath = path.join(tmpWs, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>导出报告</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', response: '已生成 q4-stats.csv' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+
+    const setFilesCalls = [];
+    let previewCount = 0;
+
+    const makeLocator = (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel.includes("input[type='file']")) return 1;
+        if (sel.includes('contenteditable') || sel.includes('send-button')) return 1;
+        return 0;
+      },
+      async isVisible() { return true; },
+      async click() {},
+      async evaluate() { return false; },
+      async setInputFiles(files) {
+        setFilesCalls.push({ sel, files });
+        previewCount += files.length;
+      },
+    });
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/chatRef1',
+      isClosed: () => false,
+      context: () => ({
+        newCDPSession: async () => ({
+          send: async () => {},
+          detach: async () => {},
+        }),
+      }),
+      keyboard: { insertText: async () => {}, press: async () => {} },
+      locator: (sel) => makeLocator(sel),
+      evaluate: async () => ({ previewCount, loadingCount: 0, scoped: true }),
+    };
+
+    const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+    const config = {
+      modeB: { appUrl: 'https://gemini.google.com/app' },
+      sender: { contextAsFileThreshold: 0, navigationTimeoutMs: 2000, imageUploadTimeoutMs: 2000, newUrlCaptureTimeoutMs: 2000 },
+      transcript: { minTurns: 0, maxTurns: 10 },
+    };
+
+    const res = await sendToGemini(
+      page,
+      {
+        intentModeId: 'planning',
+        userInput: '帮我分析这份 CSV 报表',
+        turns: 1,
+        workspaceAttachmentPaths: ['q4-stats.csv', 'chart.png'],
+      },
+      {
+        workspaceRoot: tmpWs,
+        config,
+        selectors,
+        promptsConfig: PROMPTS,
+        activeSession: { conversationId: 'conv-ref-test', transcriptPath },
+        skipSessionRouting: true,
+        sddManifest: null,
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(res.uploadChannel, 'input_files');
+    assert.equal(res.attachmentCount, 3, 'Expected context notes + q4-stats.csv + chart.png');
+
+    const docCall = setFilesCalls.find((c) => c.sel.includes('.pdf'));
+    const mediaCall = setFilesCalls.find((c) => c.sel.includes('video/*'));
+    assert.ok(docCall, 'Expected doc channel setInputFiles call');
+    assert.ok(mediaCall, 'Expected media channel setInputFiles call');
+    assert.ok(docCall.files.some((f) => f.endsWith('q4-stats.csv')), 'CSV must be uploaded on doc channel');
+    assert.ok(docCall.files.some((f) => path.basename(f).startsWith('recent-dev-notes-')), 'Transcript notes must offload to doc channel');
+    assert.ok(mediaCall.files.some((f) => f.endsWith('chart.png')), 'PNG must be uploaded on media channel');
+
+    // Enforce 10-attachment total slot cap
+    const elevenAttachments = Array.from({ length: 9 }, (_, i) => ({
+      name: `img-${i}.png`,
+      mimeType: 'image/png',
+      base64: Buffer.from('x').toString('base64'),
+      isImage: true,
+    }));
+    await assert.rejects(
+      () => sendToGemini(
+        page,
+        {
+          intentModeId: 'planning',
+          userInput: '超限测试',
+          turns: 0,
+          attachments: elevenAttachments,
+          workspaceAttachmentPaths: ['q4-stats.csv', 'chart.png'],
+        },
+        {
+          workspaceRoot: tmpWs,
+          config,
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: null,
+          skipSessionRouting: true,
+          sddManifest: null,
+        }
+      ),
+      /单次最多附带 10 个附件/
+    );
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
 });

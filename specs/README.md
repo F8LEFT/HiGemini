@@ -21,3 +21,4 @@
 | :--- | :--- | :--- | :--- |
 | **000** | `Core Dual-Mode Bridge & HUD` | Mode A(`19222` + `noDefaults`) / Mode B 兜底、1:1 会话隔离、MCP App 双入口、按需剪贴板灯箱、按轮勾选摘要与网关脱敏转附件 | **已完成（`76` 项单测通过 + Mode A 日常实机运行）** |
 | **001** | `SDD Meta-Blueprint & Self-Hosting` | 内置 `sdd-blueprint.md`、Manifest 沙箱校验、仓库嗅探器、HUD 四路动态监测、`/apply-gemini` 三路分诊及 `HiGemini` 自身宪章与静态守卫落地 | **已完成（Pass 2 宪章、静态守卫与 CI 同构门禁已落盘）** |
+| **002** | `Transcript-Referenced File Quick-Attach` | 日志脱敏前纯函数文件引用提取与 Fail-Closed 沙箱、独立原文件直传通道（`workspaceAttachmentPaths`）、HUD 三处联动芯片与 10 槽位预算协调 | **已完成（94 项单测通过 + Mode A 实机运行）** |

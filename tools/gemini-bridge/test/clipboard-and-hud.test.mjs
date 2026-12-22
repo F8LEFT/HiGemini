@@ -138,6 +138,11 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
     'ag-ws-sdd-bundles',
     'ag-ws-sdd-risk',
     'ag-ws-sdd-bundle-row',
+    'ag-ws-ref-section',
+    'ag-ws-ref-list',
+    'ag-ref-bar',
+    'ag-ref-bar-chips',
+    'ag-ref-more-btn',
     'ag-git-diff-check',
     'ag-ws-search',
     'ag-ws-file-list',
@@ -177,8 +182,12 @@ test('parseHtmlToAst parses hud.html cleanly with zero <script> tags and all req
 
   const metaIdx = html.indexOf('class="ag-meta-row"');
   const pickerIdx = html.indexOf('id="ag-preview-box"');
+  const refBarIdx = html.indexOf('id="ag-ref-bar"');
   const textareaIdx = html.indexOf('id="ag-prompt-input"');
-  assert.ok(metaIdx > 0 && pickerIdx > metaIdx && textareaIdx > pickerIdx, '#ag-preview-box must sit between .ag-meta-row and #ag-prompt-input');
+  assert.ok(
+    metaIdx > 0 && pickerIdx > metaIdx && refBarIdx > pickerIdx && textareaIdx > refBarIdx,
+    '#ag-preview-box and #ag-ref-bar must sit in order between .ag-meta-row and #ag-prompt-input'
+  );
 });
 
 test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, and no DOM offset injection', () => {
@@ -233,6 +242,14 @@ test('hud.js has valid JS syntax, zero innerHTML/DOMParser, click-through host, 
   assert.ok(codeOnly.includes('showPathTooltip') && codeOnly.includes('hidePathTooltip'), 'hud.js must wire full-path hover tooltip');
   assert.ok(codeOnly.includes('positionWsPopover'), 'hud.js must clamp @ 项目 popover within viewport bounds');
   assert.ok(codeOnly.includes('prepareSddInit') && codeOnly.includes('sentBundleKeys'), 'hud.js must wire SDD init and incremental bundle keys');
+  assert.ok(codeOnly.includes('selectedRefAttachments'), 'hud.js must maintain selectedRefAttachments state');
+  assert.ok(codeOnly.includes('workspaceAttachmentPaths'), 'hud.js must send workspaceAttachmentPaths');
+  assert.ok(codeOnly.includes('toggleRefAttachment'), 'hud.js must wire toggleRefAttachment');
+  assert.ok(codeOnly.includes('renderRefQuickBar'), 'hud.js must render input-area quick bar');
+  assert.ok(codeOnly.includes('renderWsRefSection'), 'hud.js must render @ 项目 referenced-files section');
+  assert.ok(codeOnly.includes('ag-tp-ref-bar'), 'hud.js must render expanded turn reference chips');
+  assert.ok(codeOnly.includes('单次最多附带 10 个附件'), 'hud.js must enforce 10-attachment toast cap');
+  assert.ok(css.includes('.ag-ref-bar') && css.includes('.ag-ws-ref-section') && css.includes('.ag-file-chip.ref-file'), 'hud.css must style quick-attach surfaces');
   execFileSync(process.execPath, ['--check', jsPath]);
 });
 

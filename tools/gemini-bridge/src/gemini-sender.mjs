@@ -11,7 +11,7 @@ import {
   setSessionBinding,
   writeSendDebugSnapshot,
 } from './session-store.mjs';
-import { formatTurnsForPrompt, readRecentTurns } from './transcript-parser.mjs';
+import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } from './transcript-parser.mjs';
 import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
 import { loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
@@ -379,18 +379,76 @@ async function setFilesViaInputOrChooser(page, filePaths, inputSelectors, select
   return false;
 }
 
+const DEFAULT_WORKSPACE_ATTACHMENT_MAX_BYTES = 20 * 1024 * 1024;
+const MEDIA_UPLOAD_EXTS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp',
+  '.mp4', '.mov', '.webm', '.avi', '.mkv',
+]);
+const IMAGE_UPLOAD_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+
+/**
+ * Re-validates HUD-supplied workspace relative paths against the Fail-Closed sandbox
+ * before uploading them directly via CDP `setInputFiles`.
+ */
+export function resolveSafeWorkspaceAttachments(
+  workspaceRoot,
+  relPaths = [],
+  { maxBytes = DEFAULT_WORKSPACE_ATTACHMENT_MAX_BYTES } = {}
+) {
+  if (!Array.isArray(relPaths) || relPaths.length === 0) return [];
+
+  const uniqueInputs = Array.from(
+    new Set(
+      relPaths
+        .map((p) => String(p || '').trim())
+        .filter(Boolean)
+    )
+  );
+  if (uniqueInputs.length === 0) return [];
+
+  const seenRealPaths = new Set();
+  const resolved = [];
+
+  for (const rel of uniqueInputs) {
+    const check = validateWorkspaceFileSandbox(workspaceRoot, rel, { maxBytes });
+    if (!check.ok) {
+      if (check.reason === 'outside_workspace' || check.reason === 'sensitive_file' || check.reason === 'ignored_path') {
+        throw new Error(`不允许附带工作区外或受限文件: ${rel}`);
+      }
+      if (check.reason === 'too_large') {
+        throw new Error(`关联文件超过 20MB 上限: ${rel}`);
+      }
+      throw new Error(`关联文件不存在或不可读取: ${rel}`);
+    }
+    if (seenRealPaths.has(check.realPath)) continue;
+    seenRealPaths.add(check.realPath);
+    resolved.push({
+      filePath: check.realPath,
+      relPath: check.relPath,
+      filename: path.basename(check.realPath),
+      size: check.sizeBytes,
+      ext: check.ext,
+      category: check.category,
+      isMedia: MEDIA_UPLOAD_EXTS.has(check.ext),
+      isImage: IMAGE_UPLOAD_EXTS.has(check.ext),
+    });
+  }
+
+  return resolved;
+}
+
 async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachments, extraDocFiles, selectors, timeoutMs = 30000) {
-  const docFileObjects = Array.isArray(extraDocFiles)
+  const extraFileObjects = Array.isArray(extraDocFiles)
     ? extraDocFiles.filter((f) => f && f.filePath)
     : (extraDocFiles && extraDocFiles.filePath ? [extraDocFiles] : []);
-  const hasDocs = docFileObjects.length > 0;
-  const allArePureImages = !hasDocs && attachments.length > 0 && attachments.every((a) => {
+  const hasExtraFiles = extraFileObjects.length > 0;
+  const allArePureImages = !hasExtraFiles && attachments.length > 0 && attachments.every((a) => {
     return a.isImage !== undefined
       ? Boolean(a.isImage)
       : String(a.mimeType || '').startsWith('image/');
   });
 
-  if (attachments.length === 0 && !hasDocs) {
+  if (attachments.length === 0 && !hasExtraFiles) {
     return { count: 0, settled: true, channel: 'none' };
   }
 
@@ -404,8 +462,13 @@ async function uploadFilesDualChannel(page, inputLocator, workspaceRoot, attachm
   const { tmpDir } = getGlobalBridgePaths();
   fs.mkdirSync(tmpDir, { recursive: true });
   const now = Date.now();
-  const docPaths = docFileObjects.map((f) => f.filePath);
+  const docPaths = [];
   const mediaPaths = [];
+
+  for (const f of extraFileObjects) {
+    if (f.isMedia) mediaPaths.push(f.filePath);
+    else docPaths.push(f.filePath);
+  }
 
   attachments.forEach((item, idx) => {
     if (!item?.base64) return;
@@ -786,8 +849,16 @@ export async function sendToGemini(page, payload, deps) {
     ? payload.attachments
     : (Array.isArray(payload?.images) ? payload.images : []);
   const workspaceFiles = Array.isArray(payload?.workspaceFiles) ? payload.workspaceFiles : [];
+  const workspaceAttachmentPaths = Array.isArray(payload?.workspaceAttachmentPaths)
+    ? payload.workspaceAttachmentPaths
+    : [];
   const includeGitDiff = Boolean(payload?.includeGitDiff);
   const geminiTool = payload?.geminiTool || '';
+
+  const resolvedWorkspaceAttachments = resolveSafeWorkspaceAttachments(
+    workspaceRoot,
+    workspaceAttachmentPaths
+  );
 
   let bundleFile = null;
   if (workspaceFiles.length > 0 || includeGitDiff) {
@@ -795,6 +866,11 @@ export async function sendToGemini(page, payload, deps) {
       filePaths: workspaceFiles,
       includeGitDiff,
     });
+  }
+
+  const preContextSlots = attachments.length + resolvedWorkspaceAttachments.length + (bundleFile ? 1 : 0);
+  if (preContextSlots > 10) {
+    throw new Error('单次最多附带 10 个附件，请移除部分附件后再发送');
   }
 
   const requestedTurns = rawTextOverride === null
@@ -816,7 +892,7 @@ export async function sendToGemini(page, payload, deps) {
     : (loadWorkspaceSddManifest(workspaceRoot, { checkExistence: false }).manifest || null);
   const hasImageAttachments = attachments.some((a) => {
     return a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/');
-  });
+  }) || resolvedWorkspaceAttachments.some((f) => f.isImage);
   const directiveState = resolveDirectiveMode(binding, currentPreset);
   let promptText = '';
   let turnCount = 0;
@@ -850,10 +926,12 @@ export async function sendToGemini(page, payload, deps) {
 
     const rawThreshold = config.sender?.contextAsFileThreshold;
     const threshold = rawThreshold === undefined || rawThreshold === null ? 0 : Number(rawThreshold);
-    const alreadyUsingFileChannel = Boolean(bundleFile) || attachments.some((a) => {
-      return !(a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/'));
-    });
-    const hasSlot = (attachments.length + (bundleFile ? 1 : 0)) < 10;
+    const alreadyUsingFileChannel = Boolean(bundleFile)
+      || resolvedWorkspaceAttachments.length > 0
+      || attachments.some((a) => {
+        return !(a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/'));
+      });
+    const hasSlot = preContextSlots < 10;
 
     let inlineSummary = transcriptSummary;
     let attachedName = '';
@@ -890,7 +968,7 @@ export async function sendToGemini(page, payload, deps) {
     });
   }
 
-  const extraDocFiles = [bundleFile, contextNotesFile].filter(Boolean);
+  const extraDocFiles = [bundleFile, contextNotesFile, ...resolvedWorkspaceAttachments].filter(Boolean);
 
   const debugSnapshot = {
     timestamp: new Date().toISOString(),
@@ -909,6 +987,7 @@ export async function sendToGemini(page, payload, deps) {
     userInput: typeof rawTextOverride === 'string' ? '[rawTextOverride]' : (payload?.userInput || ''),
     promptText,
     attachmentCount: attachments.length + extraDocFiles.length,
+    workspaceAttachmentPaths: resolvedWorkspaceAttachments.map((f) => f.relPath),
     bundleFile: bundleFile ? { filename: bundleFile.filename, fileCount: bundleFile.fileCount, includedDiff: bundleFile.includedDiff, size: bundleFile.size } : null,
     attachments: attachments.map((img, i) => ({
       name: img?.name || `file-${i + 1}`,

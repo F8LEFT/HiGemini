@@ -1,5 +1,7 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { neutralizeHandoffPrompt, sanitizeContextForWeb } from './context-sanitizer.mjs';
 
 const SYSTEM_TAG_NAMES = [
@@ -537,7 +539,234 @@ function buildTurnId(turn, seenIds) {
   return unique;
 }
 
-function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 65536, keepCodeBlocks = false } = {}) {
+const DEFAULT_REF_MAX_BYTES = 20 * 1024 * 1024;
+const REF_IGNORED_SEGMENTS = new Set([
+  '.git',
+  'node_modules',
+  '.venv',
+  '__pycache__',
+  '.next',
+  '.cache',
+  'coverage',
+  '.DS_Store',
+]);
+const REF_SENSITIVE_EXTS = new Set([
+  '.pem',
+  '.key',
+  '.p12',
+  '.pfx',
+  '.jks',
+  '.kdbx',
+  '.crt',
+  '.cer',
+  '.der',
+]);
+const REF_SENSITIVE_BASENAME_RES = [
+  /^\.env(?:\.|$)/i,
+  /^(?:id_rsa|id_dsa|id_ecdsa|id_ed25519)(?:\.pub)?$/i,
+  /^(?:\.npmrc|\.pypirc|\.netrc|\.htpasswd|\.pgpass)$/i,
+  /(?:^|[._-])(?:credentials?|secrets?|private[_-]?key)(?:[._-]|$)/i,
+];
+const REF_REPORT_EXTS = new Set(['.csv', '.tsv', '.json', '.jsonl', '.parquet', '.xlsx', '.xls', '.html', '.htm']);
+const REF_DOC_EXTS = new Set(['.pdf', '.md', '.markdown', '.txt', '.docx', '.doc', '.rtf', '.yaml', '.yml', '.xml']);
+const REF_MEDIA_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.bmp', '.mp4', '.mov', '.webm']);
+const REF_CATEGORY_PRIORITY = { report: 0, doc: 1, media: 2, code: 3 };
+
+function classifyRefCategory(ext) {
+  if (REF_REPORT_EXTS.has(ext)) return 'report';
+  if (REF_DOC_EXTS.has(ext)) return 'doc';
+  if (REF_MEDIA_EXTS.has(ext)) return 'media';
+  return 'code';
+}
+
+function cleanRefCandidate(rawCandidate) {
+  if (typeof rawCandidate !== 'string') return '';
+  let s = rawCandidate.trim();
+  if (!s) return '';
+  if ((s.startsWith('<') && s.endsWith('>')) || (s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
+    s = s.slice(1, -1).trim();
+  }
+  s = s.replace(/[.,;:!?）)\]】。，；：]+$/u, '').trim();
+  if (!s || s.includes('\0')) return '';
+
+  // Strip fragment (#L10-L25) and query (?foo=bar)
+  const hashIdx = s.indexOf('#');
+  if (hashIdx >= 0) s = s.slice(0, hashIdx);
+  const queryIdx = s.indexOf('?');
+  if (queryIdx >= 0) s = s.slice(0, queryIdx);
+  s = s.trim();
+  if (!s) return '';
+
+  // Strip trailing :line or :line:col (keep Windows drive prefixes intact)
+  if (!/^file:\/\//i.test(s)) {
+    s = s.replace(/(?<=[^:\s]):\d+(?::\d+)?$/, '');
+  }
+  s = s.replace(/[.,;:!?）)\]】。，；：]+$/u, '').trim();
+  return s;
+}
+
+/**
+ * Fail-Closed path sandbox validator for workspace file references and direct attachments.
+ * Only allows real, regular files strictly inside `fs.realpathSync(workspaceRoot)` that
+ * are not ignored, sensitive/credential, self-artifact, or above `maxBytes`.
+ */
+export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxBytes = DEFAULT_REF_MAX_BYTES } = {}) {
+  if (!workspaceRoot || typeof workspaceRoot !== 'string') {
+    return { ok: false, reason: 'invalid_workspace' };
+  }
+  const rawRoot = path.resolve(workspaceRoot);
+  let realRoot;
+  try {
+    realRoot = fs.realpathSync(rawRoot);
+  } catch {
+    return { ok: false, reason: 'invalid_workspace' };
+  }
+
+  let cleaned = cleanRefCandidate(rawCandidate);
+  if (!cleaned) return { ok: false, reason: 'empty' };
+
+  if (/^file:\/\//i.test(cleaned)) {
+    try {
+      cleaned = fileURLToPath(cleaned);
+    } catch {
+      return { ok: false, reason: 'invalid_uri' };
+    }
+  } else if (/^(?:https?|mailto|conversation|data|javascript):/i.test(cleaned)) {
+    return { ok: false, reason: 'unsupported_scheme' };
+  } else if (cleaned.startsWith('@') && !cleaned.startsWith('@/')) {
+    cleaned = cleaned.slice(1).trim();
+  }
+
+  if (!cleaned || cleaned.includes('\0')) {
+    return { ok: false, reason: 'empty' };
+  }
+
+  const resolved = path.isAbsolute(cleaned)
+    ? path.resolve(cleaned)
+    : path.resolve(realRoot, cleaned);
+
+  const isLexicallyInside = (rootPath, targetPath) => {
+    const rel = path.relative(rootPath, targetPath);
+    return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel));
+  };
+  if (!isLexicallyInside(realRoot, resolved) && !isLexicallyInside(rawRoot, resolved)) {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(resolved);
+  } catch {
+    return { ok: false, reason: 'not_found' };
+  }
+
+  const realRel = path.relative(realRoot, realTarget);
+  if (!realRel || realRel === '.' || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+
+  const relPath = realRel.split(path.sep).join('/');
+  const segments = relPath.split('/');
+  if (segments.some((seg) => REF_IGNORED_SEGMENTS.has(seg))) {
+    return { ok: false, reason: 'ignored_path' };
+  }
+  if (
+    relPath === '.antigravity/bridge'
+    || relPath.startsWith('.antigravity/bridge/')
+    || relPath.startsWith('.antigravity/specs/latest-')
+  ) {
+    return { ok: false, reason: 'ignored_path' };
+  }
+
+  const baseName = path.basename(relPath);
+  const ext = path.extname(baseName).toLowerCase();
+  if (REF_SENSITIVE_EXTS.has(ext) || REF_SENSITIVE_BASENAME_RES.some((re) => re.test(baseName))) {
+    return { ok: false, reason: 'sensitive_file' };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(realTarget);
+  } catch {
+    return { ok: false, reason: 'not_found' };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, reason: 'not_a_file' };
+  }
+  if (Number.isFinite(maxBytes) && maxBytes > 0 && stat.size > maxBytes) {
+    return { ok: false, reason: 'too_large' };
+  }
+
+  return {
+    ok: true,
+    relPath,
+    realPath: realTarget,
+    ext,
+    sizeBytes: stat.size,
+    category: classifyRefCategory(ext),
+  };
+}
+
+/**
+ * Extracts and validates workspace file references from raw (pre-sanitization) turn text.
+ * Supports Markdown links, bare `file://` URIs, inline backticks, and `@rel/path.ext` tokens.
+ */
+export function extractTurnFileReferences(rawText, { workspaceRoot = '', maxBytes = DEFAULT_REF_MAX_BYTES } = {}) {
+  if (!rawText || typeof rawText !== 'string' || !workspaceRoot) return [];
+
+  const candidates = [];
+  const pushCandidate = (value, index) => {
+    if (!value) return;
+    candidates.push({ value, index });
+  };
+
+  for (const m of rawText.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+    pushCandidate(m[1], m.index ?? 0);
+  }
+  for (const m of rawText.matchAll(/file:\/\/\/[^\s)\]`"'<>]+/gi)) {
+    pushCandidate(m[0], m.index ?? 0);
+  }
+  for (const m of rawText.matchAll(/`([^`\r\n]{2,260})`/g)) {
+    const token = m[1].trim();
+    if (!token || /\s/.test(token)) continue;
+    if (/^file:\/\//i.test(token) || /\.[A-Za-z0-9]{1,12}(?:[#:]|$)/.test(token)) {
+      pushCandidate(token, m.index ?? 0);
+    }
+  }
+  for (const m of rawText.matchAll(/(?:^|[\s(（:：,，、])@([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})(?=$|[\s)）.,;:!?，。；：])/gm)) {
+    pushCandidate(m[1], m.index ?? 0);
+  }
+
+  candidates.sort((a, b) => a.index - b.index);
+
+  const byRelPath = new Map();
+  let order = 0;
+  for (const cand of candidates) {
+    const checked = validateWorkspaceFileSandbox(workspaceRoot, cand.value, { maxBytes });
+    if (!checked.ok) continue;
+    if (!byRelPath.has(checked.relPath)) {
+      byRelPath.set(checked.relPath, {
+        relPath: checked.relPath,
+        ext: checked.ext,
+        sizeBytes: checked.sizeBytes,
+        category: checked.category,
+        _order: order,
+      });
+      order += 1;
+    }
+  }
+
+  return Array.from(byRelPath.values())
+    .sort((a, b) => {
+      const pa = REF_CATEGORY_PRIORITY[a.category] ?? 9;
+      const pb = REF_CATEGORY_PRIORITY[b.category] ?? 9;
+      if (pa !== pb) return pa - pb;
+      return a._order - b._order;
+    })
+    .map(({ relPath, ext, sizeBytes, category }) => ({ relPath, ext, sizeBytes, category }));
+}
+
+function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 65536, keepCodeBlocks = false, collectRawText = false } = {}) {
   const targetUsers = Math.max(0, Math.floor(Number(scanLimit) || 0));
   if (targetUsers === 0 || !transcriptPath || !fs.existsSync(transcriptPath)) {
     return [];
@@ -562,6 +791,7 @@ function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 6553
     collectedReversed.push({
       role: parsed.role,
       text: sanitized,
+      rawText: collectRawText ? parsed.text : '',
       stepIndex: parsed.stepIndex,
       createdAt: parsed.createdAt,
     });
@@ -582,6 +812,7 @@ function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 6553
       current = {
         user: msg.text,
         assistant: '',
+        ...(collectRawText ? { rawUser: msg.rawText, rawAssistant: '' } : {}),
         stepIndex: msg.stepIndex,
         createdAt: msg.createdAt,
       };
@@ -590,6 +821,7 @@ function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 6553
         current = {
           user: '',
           assistant: msg.text,
+          ...(collectRawText ? { rawUser: '', rawAssistant: msg.rawText } : {}),
           stepIndex: msg.stepIndex,
           createdAt: msg.createdAt,
         };
@@ -597,6 +829,11 @@ function extractChronologicalTurns(transcriptPath, scanLimit, { chunkSize = 6553
         current.assistant = current.assistant
           ? `${current.assistant}\n\n${msg.text}`
           : msg.text;
+        if (collectRawText) {
+          current.rawAssistant = current.rawAssistant
+            ? `${current.rawAssistant}\n\n${msg.rawText}`
+            : msg.rawText;
+        }
       }
     }
   }
@@ -711,6 +948,7 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
   const turns = extractChronologicalTurns(transcriptPath, maxCandidates, {
     chunkSize,
     keepCodeBlocks: resolvedBudget.keepCodeBlocks,
+    collectRawText: Boolean(workspaceRoot),
   });
 
   const candidates = turns.map((turn, idx) => {
@@ -761,6 +999,10 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
       ? `${cleanPreviewRaw.slice(0, 119)}…`
       : cleanPreviewRaw;
 
+    const referencedFiles = workspaceRoot
+      ? extractTurnFileReferences(`${turn.rawAssistant || ''}\n${turn.rawUser || ''}`, { workspaceRoot })
+      : [];
+
     return {
       id: turn.id,
       turnNumber: idx + 1,
@@ -771,6 +1013,7 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
       sanitizedFullText,
       charCount: sanitizedFullText.length,
       isTrivial,
+      referencedFiles,
     };
   });
 
