@@ -282,13 +282,14 @@ const activePageMonitors = new WeakMap();
 export function classifyGeminiNetworkUrl(url, method = 'GET') {
   const rawUrl = String(url || '');
   if (!rawUrl) return null;
-  if (
-    /StreamGenerate/i.test(rawUrl)
-    || /^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+\/processSession(?:\b|\?|$)/i.test(rawUrl)
-  ) {
+  const upperMethod = String(method || 'GET').toUpperCase();
+  if (/StreamGenerate/i.test(rawUrl)) {
     return 'stream_generate';
   }
-  const upperMethod = String(method || 'GET').toUpperCase();
+  if (/^https:\/\/geminiweb-pa\.clients6\.google\.com\/v\d+\/processSession(?:\b|\?|$)/i.test(rawUrl)) {
+    // Only track POST (actual turn submission); ignore GET 60s background keepalive heartbeats
+    return upperMethod === 'POST' ? 'stream_generate' : null;
+  }
   if (upperMethod === 'POST' || upperMethod === 'PUT') {
     if (
       /^https:\/\/(?:push\.clients6\.google\.com|content-push\.googleapis\.com)\//i.test(rawUrl)
@@ -298,6 +299,74 @@ export function classifyGeminiNetworkUrl(url, method = 'GET') {
     }
   }
   return null;
+}
+
+const REFUSAL_FALLBACK_RE = /我只是一个(?:语言模型|文本\s*AI)|超出了我的程序逻辑范畴|I(?:'m| am) (?:just )?a (?:language model|text-based AI)/i;
+
+/**
+ * Captures a lightweight read-only snapshot of Gemini's latest model-response DOM
+ * to distinguish real TTFT/completion from empty blue dots or refusal fallbacks.
+ */
+export async function captureResponseProgressSnapshot(page, selectors = null) {
+  if (typeof page?.evaluate !== 'function') return null;
+  const responseSelectors = Array.isArray(selectors?.gemini?.modelResponse) && selectors.gemini.modelResponse.length > 0
+    ? selectors.gemini.modelResponse
+    : ['model-response'];
+  const stopSelectors = Array.isArray(selectors?.gemini?.stopButton) && selectors.gemini.stopButton.length > 0
+    ? selectors.gemini.stopButton
+    : ["button[aria-label*='Stop']", "button[aria-label*='停止']"];
+  try {
+    const snap = await page.evaluate(
+      ({ resSels, stSels }) => {
+        if (typeof document === 'undefined') return null;
+        let nodes = [];
+        for (const sel of resSels) {
+          try {
+            const list = document.querySelectorAll(sel);
+            if (list && list.length > 0) {
+              nodes = Array.from(list);
+              break;
+            }
+          } catch {}
+        }
+        const last = nodes.length > 0 ? nodes[nodes.length - 1] : null;
+        const rawText = last ? String(last.innerText || '').trim() : '';
+        const stripped = rawText.replace(/^Gemini\s+said\s*/i, '').trim();
+        let stopBtnVisible = false;
+        for (const sel of stSels) {
+          try {
+            const btn = document.querySelector(sel);
+            if (!btn) continue;
+            const style = typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+              ? window.getComputedStyle(btn)
+              : null;
+            if (!style || (style.display !== 'none' && style.visibility !== 'hidden' && style.opacity !== '0')) {
+              const rect = typeof btn.getBoundingClientRect === 'function' ? btn.getBoundingClientRect() : { width: 1, height: 1 };
+              if (rect.width > 0 && rect.height > 0) {
+                stopBtnVisible = true;
+                break;
+              }
+            }
+          } catch {}
+        }
+        return {
+          supported: true,
+          responseCount: nodes.length,
+          textLength: stripped.length,
+          snippet: stripped.slice(0, 100),
+          stopBtnVisible,
+        };
+      },
+      { resSels: responseSelectors, stSels: stopSelectors }
+    );
+    if (!snap || snap.supported !== true) return null;
+    return {
+      ...snap,
+      isRefusalFallback: Boolean(snap.snippet && REFUSAL_FALLBACK_RE.test(snap.snippet)),
+    };
+  } catch {
+    return null;
+  }
 }
 
 function sanitizeDiagnosticUrl(rawUrl) {
@@ -345,7 +414,10 @@ export function createSendNetworkMonitor(page, meta = {}) {
   let nextId = 1;
   let disposed = false;
   let watchTimer = null;
+  let domPollTimer = null;
+  let domTtftActive = false;
   let postSendWatching = false;
+  let currentStatus = 'preparing';
 
   const findOrIgnore = (req) => {
     if (!req || typeof req !== 'object') return null;
@@ -399,11 +471,15 @@ export function createSendNetworkMonitor(page, meta = {}) {
     const streams = entries.filter((e) => e.kind === 'stream_generate');
     if (streams.length === 0) return;
     const hasActiveStream = streams.some((e) => e.state === 'pending' || e.state === 'responded');
+    const hasFailedStream = streams.some(isFailedNetworkEntry);
     if (hasActiveStream) {
       persist('sent_watching_stream');
       return;
     }
-    const hasFailedStream = streams.some(isFailedNetworkEntry);
+    if (domTtftActive && !hasFailedStream) {
+      persist(currentStatus === 'first_token_observed' ? 'first_token_observed' : 'sent_watching_stream');
+      return;
+    }
     persist(hasFailedStream ? 'stream_failed' : 'stream_finished');
     dispose();
   };
@@ -497,6 +573,12 @@ export function createSendNetworkMonitor(page, meta = {}) {
     if (streamGenerates.some(isFailedNetworkEntry)) {
       return 'stream_failed';
     }
+    if (status === 'refusal_fallback_observed') {
+      return 'server_refusal_fallback';
+    }
+    if (status === 'timeout' && domTtftActive && !milestones.firstTokenAt) {
+      return 'empty_blue_dots_timeout';
+    }
     if (
       status === 'stream_finished'
       && streamGenerates.length > 0
@@ -534,6 +616,7 @@ export function createSendNetworkMonitor(page, meta = {}) {
   }
 
   function persist(status, extra = {}) {
+    currentStatus = status;
     const snapshot = buildSnapshot(status, extra);
     writeSendNetworkSnapshot(meta.workspaceRoot, snapshot);
     return snapshot;
@@ -543,9 +626,14 @@ export function createSendNetworkMonitor(page, meta = {}) {
     if (disposed) return;
     disposed = true;
     postSendWatching = false;
+    domTtftActive = false;
     if (watchTimer) {
       clearTimeout(watchTimer);
       watchTimer = null;
+    }
+    if (domPollTimer) {
+      clearInterval(domPollTimer);
+      domPollTimer = null;
     }
     if (canObserve) {
       page.off('request', onRequest);
@@ -558,20 +646,72 @@ export function createSendNetworkMonitor(page, meta = {}) {
     }
   }
 
-  function watchPostSendStream(maxWatchMs = 90000) {
-    if (!canObserve || !Number.isFinite(maxWatchMs) || maxWatchMs <= 0) {
+  function watchPostSendStream(maxWatchMs = 90000, options = {}) {
+    const baselineResponseCount = Number.isInteger(options?.baselineResponseCount)
+      ? options.baselineResponseCount
+      : null;
+    const selectors = options?.selectors || null;
+    const domPollIntervalMs = Number.isFinite(options?.domPollIntervalMs) && options.domPollIntervalMs > 0
+      ? options.domPollIntervalMs
+      : 1000;
+
+    if ((!canObserve && baselineResponseCount === null) || !Number.isFinite(maxWatchMs) || maxWatchMs <= 0) {
       persist('sent');
       dispose();
       return;
     }
     const existingStream = entries.filter((e) => e.kind === 'stream_generate').pop();
-    if (existingStream && (existingStream.state === 'finished' || existingStream.state === 'failed')) {
+    if (baselineResponseCount === null && existingStream && (existingStream.state === 'finished' || existingStream.state === 'failed')) {
       persist(isFailedNetworkEntry(existingStream) ? 'stream_failed' : 'stream_finished');
       dispose();
       return;
     }
     postSendWatching = true;
     persist('sent_watching_stream');
+
+    if (baselineResponseCount !== null) {
+      domTtftActive = true;
+      const sendRefMs = milestones.sendClickedAt ? Date.parse(milestones.sendClickedAt) || startTimeMs : startTimeMs;
+      let polling = false;
+      const pollDom = async () => {
+        if (disposed || polling) return;
+        polling = true;
+        try {
+          if (typeof page?.isClosed === 'function' && page.isClosed()) {
+            persist('page_closed');
+            dispose();
+            return;
+          }
+          const snap = await captureResponseProgressSnapshot(page, selectors);
+          if (!snap || disposed) return;
+          if (snap.responseCount > baselineResponseCount && snap.textLength > 0) {
+            if (!milestones.firstTokenAt) {
+              const now = Date.now();
+              markPhase('firstTokenAt', {
+                ttftMs: Math.max(0, now - sendRefMs),
+                firstResponseSnippet: snap.snippet,
+              });
+            }
+            if (snap.isRefusalFallback) {
+              persist('refusal_fallback_observed');
+              dispose();
+              return;
+            }
+            if (!snap.stopBtnVisible) {
+              persist('stream_finished');
+              dispose();
+              return;
+            }
+            persist('first_token_observed');
+          }
+        } finally {
+          polling = false;
+        }
+      };
+      domPollTimer = setInterval(pollDom, domPollIntervalMs);
+      if (typeof domPollTimer.unref === 'function') domPollTimer.unref();
+    }
+
     watchTimer = setTimeout(() => {
       if (disposed) return;
       const closed = typeof page?.isClosed === 'function' ? page.isClosed() : false;
@@ -1604,6 +1744,7 @@ export async function sendToGemini(page, payload, deps) {
       networkMonitor.markPhase('textInsertedAt');
     }
     const pendingUploadsAtSendClick = networkMonitor.getUploadState().activeCount;
+    const responseBaseline = await captureResponseProgressSnapshot(page, selectors);
     networkMonitor.markPhase('sendClickedAt', {
       pendingUploadsAtSendClick,
       uploadChannel: uploadResult.channel,
@@ -1671,7 +1812,10 @@ export async function sendToGemini(page, payload, deps) {
       toolActivated,
       finishedAt: new Date().toISOString(),
     });
-    networkMonitor.watchPostSendStream(networkPostSendWatchMs);
+    networkMonitor.watchPostSendStream(networkPostSendWatchMs, {
+      baselineResponseCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
+      selectors,
+    });
 
     const parts = [];
     if (uploadResult.count > 0) parts.push(`含 ${uploadResult.count} 个附件`);

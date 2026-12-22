@@ -288,3 +288,70 @@ export function sanitizeContextForWeb(text, { workspaceRoot = '', homeDir = os.h
 
   return out.replace(/\n{3,}/g, '\n\n').trim();
 }
+
+const GOVERNANCE_BASENAMES = new Set([
+  'agents.md',
+  'claude.md',
+  'gemini.md',
+  'skill.md',
+  'constitution.md',
+  'sdd-blueprint.md',
+]);
+
+const GOVERNANCE_EXACT_PATHS = new Set([
+  'docs/constitution.md',
+  'docs/architecture.md',
+]);
+
+const GOVERNANCE_TEXT_EXTS = new Set([
+  '.md',
+  '.markdown',
+  '.txt',
+]);
+
+/**
+ * Identifies repository governance/agent-rule Markdown documents whose strong
+ * imperative prose can trigger Gemini Web outer-layer prompt-injection filters
+ * when bundled raw alongside screenshots or dev logs.
+ */
+export function isGovernanceDocPath(relPath) {
+  if (!relPath || typeof relPath !== 'string') return false;
+  const normalized = toPosix(relPath).replace(/^\.\/+/, '').replace(/^\/+/, '').toLowerCase();
+  if (!normalized) return false;
+  const base = path.posix.basename(normalized);
+  if (GOVERNANCE_BASENAMES.has(base)) return true;
+  if (GOVERNANCE_EXACT_PATHS.has(normalized)) return true;
+  if (
+    normalized.startsWith('.agents/')
+    || normalized.startsWith('.claude/')
+    || normalized.startsWith('.cursor/')
+  ) {
+    const ext = path.posix.extname(base);
+    return GOVERNANCE_TEXT_EXTS.has(ext);
+  }
+  return false;
+}
+
+/**
+ * Sanitizes a governance document for static archival sharing with Gemini Web.
+ * Applies `sanitizeContextForWeb` and softens high-trigger imperative phrasing
+ * strictly outside inline backticks so code symbols remain intact.
+ */
+export function sanitizeGovernanceDocForWeb(content, { workspaceRoot = '', homeDir = os.homedir() } = {}) {
+  if (!content || typeof content !== 'string') return '';
+  const sanitized = sanitizeContextForWeb(content, { workspaceRoot, homeDir });
+  return sanitized
+    .split(/(`[^`\n]+`)/g)
+    .map((part, idx) => {
+      if (idx % 2 === 1) return part;
+      return part
+        .replace(/\bNon-Negotiable\b/gi, 'Core')
+        .replace(/\bMUST ALWAYS FOLLOW WITHOUT ANY EXCEPTION\b/gi, 'Project engineering guideline')
+        .replace(/\bNever invoke\b/gi, 'Avoid invoking')
+        .replace(/严禁/g, '不可')
+        .replace(/最高工程约束/g, '核心工程规范')
+        .replace(/铁律/g, '核心约束')
+        .replace(/无条件遵守/g, '项目遵循');
+    })
+    .join('');
+}

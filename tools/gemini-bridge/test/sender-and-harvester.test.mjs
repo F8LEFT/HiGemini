@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, classifyGeminiNetworkUrl, createContextNotesFile, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, classifyGeminiNetworkUrl, createContextNotesFile, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -1407,6 +1407,10 @@ test('classifyGeminiNetworkUrl identifies upload endpoints, StreamGenerate, and 
     'stream_generate'
   );
   assert.equal(
+    classifyGeminiNetworkUrl('https://geminiweb-pa.clients6.google.com/v1/processSession?gsessionid=abc', 'GET'),
+    null
+  );
+  assert.equal(
     classifyGeminiNetworkUrl('https://gemini.google.com/_/BardChatUi/data/batchexecute?rpcids=abc', 'POST'),
     null
   );
@@ -1942,6 +1946,92 @@ test('sendToGemini holds gate across Scotty HTTP 308 resume chunks, waits for Pr
     assert.ok(finalDiag.uploads[2].url.endsWith('/ProcessFile'));
     assert.equal(JSON.stringify(finalDiag).includes('SECRET'), false);
     assert.equal(finalDiag.streamGenerates.length, 2);
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('createSendNetworkMonitor tracks DOM TTFT and flags refusal fallback while ignoring GET processSession heartbeats', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ttft-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ttft-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const handlers = { request: new Set(), response: new Set(), requestfinished: new Set(), requestfailed: new Set() };
+    const listenerCounts = { request: 0, response: 0, requestfinished: 0, requestfailed: 0 };
+    const emit = (type, payload) => {
+      for (const fn of [...handlers[type]]) fn(payload);
+    };
+
+    let responseCount = 1;
+    let lastSnippet = '';
+    const page = {
+      isClosed: () => false,
+      on(type, fn) {
+        handlers[type].add(fn);
+        listenerCounts[type] += 1;
+      },
+      off(type, fn) {
+        handlers[type].delete(fn);
+        listenerCounts[type] -= 1;
+      },
+      async evaluate() {
+        return {
+          supported: true,
+          responseCount,
+          textLength: lastSnippet.length,
+          snippet: lastSnippet,
+          stopBtnVisible: false,
+        };
+      },
+    };
+
+    const monitor = createSendNetworkMonitor(page, {
+      workspaceRoot: tmpWs,
+      conversationId: 'conv-ttft',
+      attachmentCount: 1,
+    });
+    monitor.markPhase('sendClickedAt', { pendingUploadsAtSendClick: 0 });
+    monitor.watchPostSendStream(5000, {
+      baselineResponseCount: 1,
+      domPollIntervalMs: 25,
+    });
+
+    // Background GET processSession heartbeat must be ignored
+    const getHeartbeat = {
+      url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?gsessionid=hb',
+      method: () => 'GET',
+    };
+    emit('request', getHeartbeat);
+
+    // POST processSession starts and finishes quickly while DOM poll keeps watching
+    const postReq = {
+      url: () => 'https://geminiweb-pa.clients6.google.com/v1/processSession?VER=8',
+      method: () => 'POST',
+    };
+    emit('request', postReq);
+    emit('response', { request: () => postReq, status: () => 200 });
+    emit('requestfinished', postReq);
+    assert.equal(listenerCounts.request, 1, 'DOM TTFT watcher must stay active after POST finishes');
+
+    // Simulate refusal fallback appearing in new model-response
+    responseCount = 2;
+    lastSnippet = '我只是一个文本 AI，在这方面没法帮到你。';
+    await new Promise((r) => setTimeout(r, 90));
+
+    assert.deepEqual(listenerCounts, { request: 0, response: 0, requestfinished: 0, requestfailed: 0 });
+    const { lastSendNetworkPath } = getGlobalBridgePaths();
+    const diag = JSON.parse(fs.readFileSync(lastSendNetworkPath, 'utf8'));
+    assert.equal(diag.status, 'refusal_fallback_observed');
+    assert.equal(diag.diagnosis, 'server_refusal_fallback');
+    assert.ok(diag.milestones.firstTokenAt);
+    assert.ok(Number.isFinite(diag.milestones.ttftMs) && diag.milestones.ttftMs >= 0);
+    assert.equal(diag.streamGenerates.length, 1, 'GET heartbeat must NOT be recorded in streamGenerates');
+    assert.equal(diag.streamGenerates[0].method, 'POST');
   } finally {
     if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
     else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;

@@ -69,6 +69,7 @@ test('createWorkspaceBundleFile merges multiple files + git diff into one markdo
     assert.equal(fs.existsSync(path.join(ws, '.antigravity')), false, 'Bundler must NOT create workspace .antigravity/');
 
     const text = fs.readFileSync(bundle.filePath, 'utf8');
+    assert.ok(text.includes('【静态参考归档声明】'), 'Bundle must include static archival disclaimer header');
     assert.ok(text.includes('## Uncommitted Git Diff'));
     assert.ok(text.includes('M src/app.ts'));
     assert.ok(text.includes('## === File: src/doc.md ==='));
@@ -152,5 +153,64 @@ test('listSmartWorkspaceFiles returns uncommitted files when dirty, last commit 
   } finally {
     fs.rmSync(ws, { recursive: true, force: true });
     fs.rmSync(nonGit, { recursive: true, force: true });
+  }
+});
+
+test('createWorkspaceBundleFile neutralizes governance docs while leaving regular source files untouched', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-gov-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-ws-gov-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+  try {
+    fs.mkdirSync(path.join(ws, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(ws, 'AGENTS.md'),
+      [
+        '# Engineering Rules',
+        '## Non-Negotiable Rules',
+        '- 严禁跳过门禁，最高工程约束是铁律，必须无条件遵守。',
+        '- Never invoke `BrowserContext` hooks or `http://127.0.0.1:19222`.',
+        '- Keep literal identifier `Non-Negotiable` inside backticks untouched.',
+      ].join('\n'),
+      'utf8'
+    );
+    fs.writeFileSync(
+      path.join(ws, 'src', 'app.js'),
+      "export const FORBIDDEN_RULE = '严禁';\nexport const TAG = 'Non-Negotiable';\n",
+      'utf8'
+    );
+
+    const bundle = await createWorkspaceBundleFile(ws, {
+      filePaths: ['AGENTS.md', 'src/app.js'],
+      now: 1700000000123,
+    });
+    assert.ok(bundle);
+    const text = fs.readFileSync(bundle.filePath, 'utf8');
+    assert.ok(text.includes('【静态参考归档声明】'));
+
+    const agentsStart = text.indexOf('## === File: AGENTS.md ===');
+    const appStart = text.indexOf('## === File: src/app.js ===');
+    assert.ok(agentsStart > 0 && appStart > agentsStart);
+    const agentsSection = text.slice(agentsStart, appStart);
+    const appSection = text.slice(appStart);
+
+    // Governance prose softened and runtime loopback endpoints neutralized
+    assert.ok(agentsSection.includes('## Core Rules'));
+    assert.ok(agentsSection.includes('不可跳过门禁'));
+    assert.ok(agentsSection.includes('核心工程规范是核心约束'));
+    assert.ok(agentsSection.includes('Avoid invoking'));
+    assert.ok(agentsSection.includes('`Non-Negotiable`'), 'Inline backtick symbol must stay untouched');
+    assert.equal(agentsSection.includes('127.0.0.1:19222'), false);
+    assert.equal(agentsSection.includes('严禁'), false);
+    assert.equal(agentsSection.includes('铁律'), false);
+
+    // Regular source file stays 100% untouched
+    assert.ok(appSection.includes("export const FORBIDDEN_RULE = '严禁';"));
+    assert.ok(appSection.includes("export const TAG = 'Non-Negotiable';"));
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
 });
