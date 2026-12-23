@@ -147,6 +147,26 @@
   const tpCloseBtn = $('ag-tp-close-btn');
   const tpList = $('ag-tp-list');
   const modeHintEl = $('ag-mode-hint');
+  const skillWrap = $('ag-skill-wrap');
+  const skillPillGroup = $('ag-skill-pill-group');
+  const skillMainBtn = $('ag-skill-main-btn');
+  const skillLabel = $('ag-skill-label');
+  const skillMenuBtn = $('ag-skill-menu-btn');
+  const skillPopover = $('ag-skill-popover');
+  const skillBindForm = $('ag-skill-bind-form');
+  const skillBindTitle = $('ag-skill-bind-title');
+  const skillNameInput = $('ag-skill-name-input');
+  const skillError = $('ag-skill-error');
+  const skillSaveBtn = $('ag-skill-save-btn');
+  const skillInitBtn = $('ag-skill-init-btn');
+  const skillMenu = $('ag-skill-menu');
+  const skillPopMeta = $('ag-skill-pop-meta');
+  const skillActDistill = $('ag-skill-act-distill');
+  const skillActCalibrate = $('ag-skill-act-calibrate');
+  const skillActHandoff = $('ag-skill-act-handoff');
+  const skillActReinit = $('ag-skill-act-reinit');
+  const skillActRename = $('ag-skill-act-rename');
+  const skillActUnbind = $('ag-skill-act-unbind');
   const toolCanvasBtn = $('ag-tool-canvas');
   const toolResearchBtn = $('ag-tool-research');
   const refBar = $('ag-ref-bar');
@@ -261,6 +281,16 @@
     sddStatus: null,
     sentBundleKeys: [],
     selectedBundleKeys: [],
+    partnerSkill: null,
+    partnerSkillSource: null,
+    partnerSkillColdStarted: false,
+    coldStartDismissed: false,
+    usePartnerSkill: false,
+    usePartnerSkillManual: false,
+    skillPopoverOpen: false,
+    skillPopoverMode: 'menu',
+    includeRepoBootstrap: false,
+    includeGitPulse: false,
     wsCandidates: [],
     wsSectionLabel: '',
     wsSectionTitle: '',
@@ -508,6 +538,7 @@
     if (!next || typeof next !== 'object') return;
     const prevConvId = state.conversationId;
     const prevChatId = state.boundChatId;
+    const prevPartnerSkill = state.partnerSkill;
     if (next.mode) state.mode = next.mode;
     if (next.modeLabel) state.modeLabel = next.modeLabel;
     if (typeof next.conversationId === 'string') state.conversationId = next.conversationId;
@@ -523,16 +554,37 @@
     if (typeof next.isLockedToPage === 'boolean') state.isLockedToPage = next.isLockedToPage;
     if (Array.isArray(next.availableSessions)) state.availableSessions = next.availableSessions;
     if (Array.isArray(next.sentBundleKeys)) state.sentBundleKeys = next.sentBundleKeys.slice();
+    if ('partnerSkill' in next) {
+      state.partnerSkill = typeof next.partnerSkill === 'string' && next.partnerSkill.trim()
+        ? next.partnerSkill.trim()
+        : null;
+    }
+    if ('partnerSkillSource' in next) {
+      state.partnerSkillSource = typeof next.partnerSkillSource === 'string' && next.partnerSkillSource.trim()
+        ? next.partnerSkillSource.trim()
+        : null;
+    }
+    if (typeof next.partnerSkillColdStarted === 'boolean') {
+      state.partnerSkillColdStarted = next.partnerSkillColdStarted;
+    } else if (state.partnerSkill) {
+      state.partnerSkillColdStarted = state.sentBundleKeys.includes(`partnerSkill:${state.partnerSkill}`);
+    } else {
+      state.partnerSkillColdStarted = false;
+    }
+    if (typeof next.coldStartDismissed === 'boolean') {
+      state.coldStartDismissed = next.coldStartDismissed;
+    }
     if (next.sddStatus && typeof next.sddStatus === 'object') {
       state.sddStatus = next.sddStatus;
       if (Array.isArray(next.sddStatus.sentBundleKeys) && !Array.isArray(next.sentBundleKeys)) {
         state.sentBundleKeys = next.sddStatus.sentBundleKeys.slice();
       }
     }
-    if (
+    const sessionChanged = Boolean(
       (prevConvId && state.conversationId && prevConvId !== state.conversationId)
       || (prevChatId && state.boundChatId !== prevChatId)
-    ) {
+    );
+    if (sessionChanged) {
       state.selectedBundleKeys = [];
       dismissedBundleKeys.clear();
       autoAddedBundleKeys.clear();
@@ -541,10 +593,24 @@
       state.selectedTurnIds = null;
       state.intentModeId = 'none';
       state.lastSentUserInput = '';
+      state.usePartnerSkillManual = false;
+      state.includeRepoBootstrap = false;
+      state.includeGitPulse = false;
+      if (typeof next.coldStartDismissed !== 'boolean') state.coldStartDismissed = false;
       stopGenerationWatchdog({ hide: true });
       renderPills();
       syncDensityButton();
       syncClipboardWatcher();
+    } else if (prevPartnerSkill !== state.partnerSkill) {
+      state.usePartnerSkillManual = false;
+      state.includeRepoBootstrap = false;
+      state.includeGitPulse = false;
+    }
+    if (!state.partnerSkill) {
+      state.usePartnerSkill = false;
+      state.usePartnerSkillManual = false;
+    } else if (!state.usePartnerSkillManual) {
+      state.usePartnerSkill = Boolean(!state.partnerSkillColdStarted && !state.coldStartDismissed);
     }
     if (Number.isFinite(next.defaultTurns)) {
       state.defaultTurns = next.defaultTurns;
@@ -555,6 +621,8 @@
     turnsVal.textContent = String(state.turns);
     syncContextControls();
     renderStatusBadge();
+    renderPartnerSkillUi();
+    syncPresetBundlesForMode(state.intentModeId);
     if (state.wsPopoverOpen) {
       renderSddWorkspaceHeader();
       renderWsRefSection();
@@ -568,6 +636,9 @@
 
   function setPopoverOpen(open) {
     state.popoverOpen = Boolean(open);
+    if (state.popoverOpen && state.skillPopoverOpen) {
+      setSkillPopoverOpen(false);
+    }
     sessionPopover.hidden = !state.popoverOpen;
     sessionMenuBtn.setAttribute('aria-expanded', String(state.popoverOpen));
     syncBackdrop();
@@ -796,6 +867,7 @@
         promptInput.focus();
       }, 0);
     } else {
+      setSkillPopoverOpen(false);
       hideHoverPreview();
       hidePathTooltip();
       closeLightbox();
@@ -850,6 +922,9 @@
       previewBox.hidden = true;
       syncContextControls();
     }
+    if (state.wsPopoverOpen && state.skillPopoverOpen) {
+      setSkillPopoverOpen(false);
+    }
     if (workspacePopover) workspacePopover.hidden = !state.wsPopoverOpen;
     if (workspaceBtn) workspaceBtn.setAttribute('aria-expanded', String(state.wsPopoverOpen));
     if (state.wsPopoverOpen) {
@@ -861,6 +936,227 @@
     } else {
       hidePathTooltip();
     }
+  }
+
+  function suggestDefaultSkillSlug() {
+    const raw = (state.sddStatus && state.sddStatus.projectName) || state.workspaceName || 'project';
+    const slug = String(raw)
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .replace(/-partner$/i, '');
+    const base = (slug || 'project').slice(0, 56).replace(/-+$/g, '') || 'project';
+    return `${base}-partner`;
+  }
+
+  function normalizeClientSkillName(raw) {
+    if (typeof raw !== 'string') return null;
+    const cleaned = raw
+      .trim()
+      .replace(/^@+/, '')
+      .replace(/^user:/i, '')
+      .replace(/^@+/, '')
+      .trim();
+    if (!cleaned || cleaned.length > 64) return null;
+    if (!/^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(cleaned)) return null;
+    return cleaned;
+  }
+
+  function positionSkillPopover() {
+    if (!skillPopover || !skillPillGroup) return;
+    skillPopover.style.left = '0px';
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    const anchorRect = skillPillGroup.getBoundingClientRect();
+    const popRect = skillPopover.getBoundingClientRect();
+    const margin = 12;
+    const availBelow = Math.floor(vh - anchorRect.bottom - 6 - margin);
+    const maxH = Math.max(160, Math.min(360, availBelow));
+    skillPopover.style.maxHeight = `${maxH}px`;
+    const popW = popRect.width || Math.min(280, Math.floor(vw * 0.88));
+    if (anchorRect.left + popW > vw - margin) {
+      const shift = Math.round(anchorRect.left + popW - (vw - margin));
+      const clampedShift = Math.min(shift, Math.max(0, Math.round(anchorRect.left - margin)));
+      skillPopover.style.left = `-${clampedShift}px`;
+    }
+  }
+
+  function renderPartnerSkillUi() {
+    if (!skillPillGroup || !skillMainBtn || !skillLabel) return;
+    const bound = Boolean(state.partnerSkill);
+    const active = Boolean(bound && state.usePartnerSkill);
+    skillPillGroup.setAttribute('data-bound', String(bound));
+    skillPillGroup.setAttribute('data-active', String(active));
+    skillMainBtn.setAttribute('aria-pressed', String(active));
+    if (bound) {
+      skillLabel.textContent = `🧠 @${state.partnerSkill}`;
+      const srcLabel = state.partnerSkillSource === 'sdd' ? 'SDD 清单' : '本地全局';
+      const statusLabel = active
+        ? '本轮将前置唤醒（点击关闭）'
+        : (state.partnerSkillColdStarted ? '本会话已冷启动（点击单次唤醒）' : '已关闭（点击单次唤醒）');
+      skillMainBtn.title = `@${state.partnerSkill}（${srcLabel}）· ${statusLabel}`;
+      if (skillMenuBtn) skillMenuBtn.hidden = false;
+      if (skillPopMeta) {
+        const tail = state.partnerSkillColdStarted ? '已冷启动' : (state.coldStartDismissed ? '已跳过首轮' : '待首轮唤醒');
+        skillPopMeta.textContent = `@${state.partnerSkill} · ${srcLabel} · ${tail}`;
+      }
+    } else {
+      skillLabel.textContent = '🧠 绑定 Skill';
+      skillMainBtn.title = '绑定或初始化当前工作区的 Gemini Partner Skill';
+      if (skillMenuBtn) {
+        skillMenuBtn.hidden = true;
+        skillMenuBtn.setAttribute('aria-expanded', 'false');
+      }
+    }
+  }
+
+  function setSkillPopoverOpen(open, mode = '') {
+    const nextOpen = Boolean(open);
+    state.skillPopoverOpen = nextOpen;
+    if (nextOpen) {
+      state.skillPopoverMode = mode || (state.partnerSkill ? 'menu' : 'bind');
+      if (state.wsPopoverOpen) setWsPopoverOpen(false);
+      if (state.previewOpen) {
+        state.previewOpen = false;
+        if (previewBox) previewBox.hidden = true;
+        syncContextControls();
+      }
+      if (skillError) {
+        skillError.textContent = '';
+        skillError.hidden = true;
+      }
+      const showBind = state.skillPopoverMode === 'bind' || !state.partnerSkill;
+      if (skillBindForm) skillBindForm.hidden = !showBind;
+      if (skillMenu) skillMenu.hidden = showBind;
+      if (showBind && skillNameInput) {
+        if (skillBindTitle) {
+          skillBindTitle.textContent = state.partnerSkill
+            ? '✏️ 修改项目 Partner Skill'
+            : '🧠 绑定项目 Partner Skill';
+        }
+        skillNameInput.value = state.partnerSkill || suggestDefaultSkillSlug();
+      }
+      renderPartnerSkillUi();
+    }
+    if (skillPopover) skillPopover.hidden = !nextOpen;
+    if (skillMenuBtn) skillMenuBtn.setAttribute('aria-expanded', String(nextOpen && state.skillPopoverMode === 'menu'));
+    if (nextOpen) {
+      positionSkillPopover();
+      if ((state.skillPopoverMode === 'bind' || !state.partnerSkill) && skillNameInput) {
+        setTimeout(() => {
+          skillNameInput.focus();
+          skillNameInput.select();
+        }, 0);
+      }
+    }
+  }
+
+  function attachSkillArchitectureContext() {
+    const bundles = getSddBundlesMap();
+    if (bundles.constitution && Array.isArray(bundles.constitution.files) && bundles.constitution.files.length > 0) {
+      if (!state.selectedBundleKeys.includes('constitution')) {
+        state.selectedBundleKeys.push('constitution');
+      }
+      dismissedBundleKeys.delete('constitution');
+      autoAddedBundleKeys.delete('constitution');
+      const hasSpecsReadme = Boolean(state.sddStatus && state.sddStatus.hasSpecsReadme);
+      if (hasSpecsReadme && !state.workspaceFiles.includes('specs/README.md')) {
+        state.workspaceFiles.push('specs/README.md');
+      }
+      state.includeRepoBootstrap = false;
+      state.includeGitPulse = true;
+      return hasSpecsReadme ? 'constitution-4pack' : 'constitution';
+    }
+    state.includeRepoBootstrap = true;
+    state.includeGitPulse = false;
+    return 'repo-bootstrap';
+  }
+
+  function prefillSkillLifecyclePrompt(kind, explicitSkillName = '') {
+    const skillName = explicitSkillName || state.partnerSkill || suggestDefaultSkillSlug();
+    const projectLabel = (state.sddStatus && state.sddStatus.projectName) || state.workspaceName || '当前项目';
+    let text = '';
+    if (kind === 'init') {
+      const ctxKind = attachSkillArchitectureContext();
+      state.usePartnerSkill = false;
+      state.usePartnerSkillManual = true;
+      const ctxHint = ctxKind === 'constitution-4pack'
+        ? '已附带黄金四件套（AGENTS.md、constitution.md、architecture.md、specs/README.md）与 Git 基线锚点'
+        : (ctxKind === 'constitution'
+            ? '已附带当前项目的核心规范文档与 Git 基线锚点'
+            : '已附带仓库结构指纹、README 摘要与 Git 基线锚点');
+      text = `我想为 ${projectLabel} 从 0 创建一个叫 \`${skillName}\` 的个人 Skill（${ctxHint}），方便以后新开会话冷启动快速对齐背景。\n\n请帮我按“快慢分离”原则直接创建 \`${skillName}\`：\n1. **只沉淀慢变量**：项目定位、四层目录分层与职责边界、不可违反的工程约束、验证门禁命令、里程碑全貌，以及 frontmatter \`description\` 里的模块名/文件名检索关键词；\n2. **基线锚点与快变量边界**：可在 Skill 头部保留 1 行代码基线锚点（\`版本 / 分支 @ commit\`）；但不要写入 Git 提交流水、临时分支、具体行号、未完成的 TODO 或尚未验证的猜想；\n3. 完成后简要列出 Skill 里沉淀了哪些模块。`;
+    } else if (kind === 'reinit') {
+      const ctxKind = attachSkillArchitectureContext();
+      state.usePartnerSkill = true;
+      state.usePartnerSkillManual = true;
+      const ctxHint = ctxKind === 'constitution-4pack'
+        ? '最新黄金四件套（AGENTS.md、constitution.md、architecture.md、specs/README.md）与 Git 变更雷达'
+        : (ctxKind === 'constitution'
+            ? '最新核心规范文档与 Git 变更雷达'
+            : '最新仓库结构指纹、README 摘要与 Git 变更雷达');
+      text = `我想基于${ctxHint}，对现有的 \`${skillName}\` 做一次翻新重建（原地覆盖更新）。\n\n请按以下原则处理：\n1. **架构与门禁以最新附件为准**：同步更新目录拓扑、模块边界、硬约束、门禁命令与里程碑版图，并刷新头部 1 行代码基线锚点；\n2. **保留旧版有效 Gotchas**：请先读取当前 \`@${skillName}\` 里已沉淀的实战暗坑/避坑经验（尤其是尚未完整写入正式文档的细节），只要依然成立就择优保留，不要洗掉；\n3. **不写快变量与流水账**：附件里的近期 Git 提交仅作变动雷达对照，请勿抄进 \`SKILL.md\`；完成后简要说明保留了哪些旧经验、更新/删除了哪些条目。`;
+    } else if (kind === 'distill') {
+      state.usePartnerSkill = true;
+      state.usePartnerSkillManual = true;
+      text = `我们刚对齐了几个长期有效的结论，想请你帮忙把它们原地合并更新进 \`${skillName}\`：\n- 仅记录**已确认 / 已验证落地**的经验、坑点或架构约束，删掉已被推翻的旧条目；\n- 不要写入临时任务进度或未验证猜想，尽量保持精简；\n- 我在下面补一句：`;
+    } else if (kind === 'calibrate') {
+      const ctxKind = attachSkillArchitectureContext();
+      state.usePartnerSkill = true;
+      state.usePartnerSkillManual = true;
+      const ctxHint = ctxKind === 'constitution-4pack'
+        ? '最新黄金四件套（AGENTS.md、constitution.md、architecture.md、specs/README.md）与 Git 变更雷达'
+        : (ctxKind === 'constitution'
+            ? '最新核心规范文档与 Git 变更雷达'
+            : '最新仓库概览快照与 Git 变更雷达');
+      text = `项目最近有结构性调整，我附上了${ctxHint}。想请你对比当前的 \`${skillName}\` 做一次原地校准：\n1. 替换掉已经过时或路径变动的架构描述，补齐新增的核心模块、约束或门禁命令，并刷新头部 1 行代码基线锚点；\n2. **保留旧版有效 Gotchas**：对 \`@${skillName}\` 中尚未写进正式文档、但依然成立的实战避坑经验予以保留，不要误删；\n3. 近期 Git 提交仅用于辅助定位新增/变动模块，请勿把提交流水写入 \`SKILL.md\`；完成后告诉我改了哪几处。`;
+    } else if (kind === 'handoff') {
+      state.usePartnerSkill = true;
+      state.usePartnerSkillManual = true;
+      text = `这个窗口聊得比较长了，我准备开个新窗口继续推进。请帮我整理一份不超过 25 行的【跨窗交接胶囊】，方便我直接粘到新会话开头：\n- 当前基线与已确认结论（剔除中途放弃的想法）；\n- 接下来要推进的具体事项与明确不做项（Non-Goals）；\n- 最后给我一行适合新窗口开场粘贴的 \`@${skillName}\` 续聊起手句。`;
+    }
+    setSkillPopoverOpen(false);
+    promptInput.value = text;
+    autoResizeTextarea();
+    renderPartnerSkillUi();
+    syncPresetBundlesForMode(state.intentModeId);
+    renderSddWorkspaceHeader();
+    renderWorkspaceSummary();
+    renderImages();
+    setTimeout(() => {
+      promptInput.focus();
+      const len = promptInput.value.length;
+      promptInput.setSelectionRange(len, len);
+    }, 0);
+  }
+
+  async function savePartnerSkillBinding(rawName) {
+    const normalized = normalizeClientSkillName(rawName);
+    if (!normalized) {
+      if (skillError) {
+        skillError.textContent = '仅支持小写字母、数字与连字符（≤64 字符）';
+        skillError.hidden = false;
+      }
+      return null;
+    }
+    if (skillError) {
+      skillError.textContent = '';
+      skillError.hidden = true;
+    }
+    const res = await rpc('setPartnerSkill', {
+      partnerSkill: normalized,
+      pageUrl: location.href,
+    });
+    if (!res || !res.ok) {
+      if (skillError) {
+        skillError.textContent = (res && res.message) || '保存 Skill 名称失败';
+        skillError.hidden = false;
+      }
+      return null;
+    }
+    if (res.state) applyServerState(res.state);
+    if (res.message) showToast(res.message, 'success', 2800);
+    return normalized;
   }
 
   function syncToolButtons() {
@@ -915,6 +1211,7 @@
     return state.images.length
       + state.selectedRefAttachments.size
       + activeBundleCount()
+      + (state.includeRepoBootstrap ? 1 : 0)
       + activeContextNoteSlot();
   }
 
@@ -1214,13 +1511,17 @@
   function syncPresetBundlesForMode(modeId) {
     const bundles = getSddBundlesMap();
     const isFree = !modeId || modeId === 'none';
+    const skipAutoBundles = Boolean(
+      state.partnerSkill && (state.usePartnerSkill || state.partnerSkillColdStarted)
+    );
     let changed = false;
 
     // Unmount previously auto-added bundles that no longer match the active template
+    // or are redundant once a Partner Skill handles cold-start context.
     for (const key of Array.from(autoAddedBundleKeys)) {
       const entry = bundles[key];
       const defaults = Array.isArray(entry && entry.defaultForPresets) ? entry.defaultForPresets : [];
-      if (isFree || !defaults.includes(modeId)) {
+      if (isFree || skipAutoBundles || !defaults.includes(modeId)) {
         autoAddedBundleKeys.delete(key);
         if (state.selectedBundleKeys.includes(key)) {
           state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
@@ -1229,7 +1530,7 @@
       }
     }
 
-    if (!isFree) {
+    if (!isFree && !skipAutoBundles) {
       for (const key of Object.keys(bundles)) {
         const entry = bundles[key];
         if (!entry || !Array.isArray(entry.files) || entry.files.length === 0) continue;
@@ -1480,6 +1781,29 @@
         if (gitDiffCheck) gitDiffCheck.checked = false;
         renderWorkspaceCandidates();
         renderWorkspaceSummary();
+        renderImages();
+      });
+      chip.appendChild(nameSpan);
+      chip.appendChild(rm);
+      thumbs.appendChild(chip);
+    }
+
+    // 1.2 Render temporary non-SDD repository bootstrap overview chip (removable via ×)
+    if (state.includeRepoBootstrap) {
+      const chip = document.createElement('div');
+      chip.className = 'ag-file-chip repo-bootstrap';
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'ag-file-chip-name';
+      nameSpan.textContent = '📦 仓库概览';
+      nameSpan.title = '发送时自动在 ~/.gemini/hi-gemini/tmp 生成脱敏仓库指纹与 README 摘要（不污染工作区）';
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'ag-file-chip-rm';
+      rm.setAttribute('aria-label', '移除仓库概览');
+      rm.textContent = '×';
+      rm.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.includeRepoBootstrap = false;
         renderImages();
       });
       chip.appendChild(nameSpan);
@@ -1993,7 +2317,7 @@
   async function handleSend() {
     if (state.busy) return;
     const text = promptInput.value.trim();
-    const hasBundle = state.workspaceFiles.length > 0 || state.includeGitDiff || state.selectedBundleKeys.length > 0;
+    const hasBundle = state.workspaceFiles.length > 0 || state.includeGitDiff || state.selectedBundleKeys.length > 0 || state.includeRepoBootstrap;
     const hasRefFiles = state.selectedRefAttachments.size > 0;
     if (!text && state.images.length === 0 && !hasBundle && !hasRefFiles) {
       showToast('请输入诉求、挂载文件/图片或勾选 @项目', 'warn', 3000);
@@ -2011,6 +2335,11 @@
     const draftIntentModeId = state.intentModeId;
     const draftGeminiTool = state.geminiTool;
     const draftSelectedTurnIds = Array.isArray(state.selectedTurnIds) ? state.selectedTurnIds.slice() : null;
+    const draftPartnerSkill = state.partnerSkill;
+    const draftUsePartnerSkill = Boolean(state.usePartnerSkill && draftPartnerSkill);
+    const draftUsePartnerSkillManual = state.usePartnerSkillManual;
+    const draftIncludeRepoBootstrap = state.includeRepoBootstrap;
+    const draftIncludeGitPulse = state.includeGitPulse;
     const sddBundles = getSddBundlesMap();
     const mergedWorkspaceFiles = draftWorkspaceFiles.slice();
     for (const key of draftSelectedBundleKeys) {
@@ -2031,6 +2360,7 @@
     stopGenerationWatchdog({ hide: true });
     sendLabel.textContent = '⏳ 填充中…';
     // Collapse drawer & hide #ag-backdrop BEFORE Playwright interacts with Gemini's input/send button
+    setSkillPopoverOpen(false);
     setWsPopoverOpen(false);
     setPopoverOpen(false);
     setExpanded(false);
@@ -2047,12 +2377,25 @@
         workspaceFiles: mergedWorkspaceFiles,
         workspaceAttachmentPaths: Array.from(draftRefAttachments.keys()),
         includeGitDiff: draftIncludeGitDiff,
+        includeGitPulse: draftIncludeGitPulse,
+        includeRepoBootstrap: draftIncludeRepoBootstrap,
         sentBundleKeys: draftSelectedBundleKeys,
+        partnerSkill: draftPartnerSkill,
+        usePartnerSkill: draftUsePartnerSkill,
+        coldStartDismissed: Boolean(state.coldStartDismissed),
         geminiTool: draftGeminiTool,
         viewportOrigin: getViewportOriginSnapshot(),
         pageUrl: location.href,
       });
       if (res && res.state) applyServerState(res.state);
+      if (draftUsePartnerSkill && draftPartnerSkill) {
+        const skillKey = `partnerSkill:${draftPartnerSkill}`;
+        if (!state.sentBundleKeys.includes(skillKey)) {
+          state.sentBundleKeys.push(skillKey);
+        }
+        state.partnerSkillColdStarted = true;
+        state.coldStartDismissed = false;
+      }
       if (text.trim().length > 0) {
         state.lastSentUserInput = text.trim();
         if (!(res && res.filledOnly)) {
@@ -2065,9 +2408,13 @@
       state.workspaceFiles = [];
       state.selectedRefAttachments.clear();
       state.includeGitDiff = false;
+      state.includeGitPulse = false;
+      state.includeRepoBootstrap = false;
       state.selectedBundleKeys = [];
       state.intentModeId = 'none';
       state.geminiTool = '';
+      state.usePartnerSkill = false;
+      state.usePartnerSkillManual = false;
       state.selectedTurnIds = null;
       expandedTurnIds.clear();
       dismissedBundleKeys.clear();
@@ -2081,6 +2428,7 @@
       syncDensityButton();
       syncContextControls();
       syncToolButtons();
+      renderPartnerSkillUi();
       syncClipboardWatcher();
       renderSddWorkspaceHeader();
       renderWorkspaceSummary();
@@ -2117,6 +2465,8 @@
       state.workspaceFiles = draftWorkspaceFiles;
       state.selectedRefAttachments = draftRefAttachments;
       state.includeGitDiff = draftIncludeGitDiff;
+      state.includeGitPulse = draftIncludeGitPulse;
+      state.includeRepoBootstrap = draftIncludeRepoBootstrap;
       state.selectedBundleKeys = draftSelectedBundleKeys;
       dismissedBundleKeys.clear();
       for (const k of draftDismissedBundleKeys) dismissedBundleKeys.add(k);
@@ -2124,12 +2474,15 @@
       for (const k of draftAutoAddedBundleKeys) autoAddedBundleKeys.add(k);
       state.intentModeId = draftIntentModeId;
       state.geminiTool = draftGeminiTool;
+      state.usePartnerSkill = draftUsePartnerSkill;
+      state.usePartnerSkillManual = draftUsePartnerSkillManual;
       state.selectedTurnIds = draftSelectedTurnIds;
       if (gitDiffCheck) gitDiffCheck.checked = draftIncludeGitDiff;
       renderPills();
       syncDensityButton();
       syncContextControls();
       syncToolButtons();
+      renderPartnerSkillUi();
       syncClipboardWatcher();
       renderSddWorkspaceHeader();
       renderWorkspaceSummary();
@@ -2625,6 +2978,11 @@
     try {
       const res = await rpc('newChat', {});
       state.lastSentUserInput = '';
+      state.usePartnerSkillManual = false;
+      state.coldStartDismissed = false;
+      state.partnerSkillColdStarted = false;
+      state.includeRepoBootstrap = false;
+      state.includeGitPulse = false;
       stopGenerationWatchdog({ hide: true });
       if (res && res.state) applyServerState(res.state);
       showToast(res && res.message ? res.message : '已新建空白 Gemini 会话', 'info', 3000);
@@ -2687,6 +3045,118 @@
       showToast(`读取剪贴板失败: ${err.message || err}`, 'error', 3500);
     }
   });
+
+  if (skillMainBtn) {
+    skillMainBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!state.partnerSkill) {
+        setSkillPopoverOpen(!state.skillPopoverOpen, 'bind');
+        return;
+      }
+      const nextUse = !state.usePartnerSkill;
+      state.usePartnerSkill = nextUse;
+      state.usePartnerSkillManual = true;
+      renderPartnerSkillUi();
+      syncPresetBundlesForMode(state.intentModeId);
+      if (!nextUse && !state.partnerSkillColdStarted && !state.coldStartDismissed) {
+        state.coldStartDismissed = true;
+        renderPartnerSkillUi();
+        rpc('setColdStartDismissed', { dismissed: true, pageUrl: location.href })
+          .then((res) => {
+            if (res && res.state) applyServerState(res.state);
+          })
+          .catch(() => {});
+      }
+    });
+  }
+  if (skillMenuBtn) {
+    skillMenuBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (state.skillPopoverOpen && state.skillPopoverMode === 'menu') {
+        setSkillPopoverOpen(false);
+      } else {
+        setSkillPopoverOpen(true, 'menu');
+      }
+    });
+  }
+  if (skillSaveBtn) {
+    skillSaveBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const saved = await savePartnerSkillBinding(skillNameInput ? skillNameInput.value : '');
+      if (saved) setSkillPopoverOpen(false);
+    });
+  }
+  if (skillInitBtn) {
+    skillInitBtn.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      const saved = await savePartnerSkillBinding(skillNameInput ? skillNameInput.value : '');
+      if (saved) prefillSkillLifecyclePrompt('init', saved);
+    });
+  }
+  if (skillNameInput) {
+    skillNameInput.addEventListener('keydown', async (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        e.stopPropagation();
+        const saved = await savePartnerSkillBinding(skillNameInput.value);
+        if (saved) setSkillPopoverOpen(false);
+      } else if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        setSkillPopoverOpen(false);
+      }
+    });
+  }
+  if (skillActDistill) {
+    skillActDistill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillSkillLifecyclePrompt('distill');
+    });
+  }
+  if (skillActCalibrate) {
+    skillActCalibrate.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillSkillLifecyclePrompt('calibrate');
+    });
+  }
+  if (skillActHandoff) {
+    skillActHandoff.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillSkillLifecyclePrompt('handoff');
+    });
+  }
+  if (skillActReinit) {
+    skillActReinit.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillSkillLifecyclePrompt('reinit');
+    });
+  }
+  if (skillActRename) {
+    skillActRename.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setSkillPopoverOpen(true, 'bind');
+    });
+  }
+  if (skillActUnbind) {
+    skillActUnbind.addEventListener('click', async (e) => {
+      e.stopPropagation();
+      setSkillPopoverOpen(false);
+      try {
+        const res = await rpc('setPartnerSkill', { unbind: true, pageUrl: location.href });
+        if (res && res.state) applyServerState(res.state);
+        if (res && res.message) showToast(res.message, 'info', 2800);
+      } catch (err) {
+        showToast(`解绑失败: ${err.message || err}`, 'error', 4000);
+      }
+    });
+  }
+  if (drawer) {
+    drawer.addEventListener('click', (e) => {
+      if (state.skillPopoverOpen && skillWrap && !skillWrap.contains(e.target)) {
+        setSkillPopoverOpen(false);
+      }
+    });
+  }
 
   if (toolCanvasBtn) {
     toolCanvasBtn.addEventListener('click', () => {
@@ -2951,6 +3421,9 @@
     if (state.previewOpen && state.wsPopoverOpen) {
       setWsPopoverOpen(false);
     }
+    if (state.previewOpen && state.skillPopoverOpen) {
+      setSkillPopoverOpen(false);
+    }
     refreshTranscriptPreview();
   });
 
@@ -3008,6 +3481,7 @@
           return;
         }
         if (state.popoverOpen) setPopoverOpen(false);
+        else if (state.skillPopoverOpen) setSkillPopoverOpen(false);
         else if (state.expanded) setExpanded(false);
       }
     },
@@ -3022,6 +3496,7 @@
   // Initial render + live state pull
   renderPills();
   renderImages();
+  renderPartnerSkillUi();
   syncToolButtons();
   syncDensityButton();
   syncContextControls();

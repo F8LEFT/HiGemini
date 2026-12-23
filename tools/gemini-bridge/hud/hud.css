@@ -1152,7 +1152,8 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  flex-wrap: wrap;
+  gap: 6px 8px;
 }
 
 .ag-mode-hint {
@@ -1199,6 +1200,192 @@
   background: var(--ag-accent-soft);
   color: var(--ag-accent);
   border-color: var(--ag-accent);
+}
+
+/* Partner Skill Cold-Start Pill & Lifecycle Popover */
+.ag-skill-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.ag-skill-pill-group {
+  display: inline-flex;
+  align-items: center;
+  height: 20px;
+  border: 1px solid var(--ag-border);
+  border-radius: 999px;
+  background: var(--ag-surface);
+  overflow: hidden;
+  transition: background 110ms ease, color 110ms ease, border-color 110ms ease;
+}
+
+.ag-skill-pill-group[data-bound="false"] {
+  border-style: dashed;
+}
+
+.ag-skill-pill-group[data-active="true"] {
+  background: var(--ag-accent-soft);
+  border-color: var(--ag-accent);
+}
+
+.ag-skill-main-btn,
+.ag-skill-menu-btn {
+  appearance: none;
+  border: none;
+  background: transparent;
+  color: var(--ag-muted);
+  font-family: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  height: 20px;
+  cursor: pointer;
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  transition: background 110ms ease, color 110ms ease;
+}
+
+.ag-skill-main-btn {
+  padding: 0 7px;
+  max-width: 170px;
+}
+
+.ag-skill-label {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 156px;
+}
+
+.ag-skill-menu-btn {
+  padding: 0 6px 0 4px;
+  border-left: 1px solid var(--ag-divider);
+}
+
+.ag-skill-menu-btn[hidden] {
+  display: none;
+}
+
+.ag-skill-main-btn:hover,
+.ag-skill-menu-btn:hover,
+.ag-skill-menu-btn[aria-expanded="true"] {
+  color: var(--ag-text);
+  background: var(--ag-surface-hover);
+}
+
+.ag-skill-pill-group[data-active="true"] .ag-skill-main-btn,
+.ag-skill-pill-group[data-active="true"] .ag-skill-menu-btn {
+  color: var(--ag-accent);
+}
+
+.ag-skill-pill-group[data-active="true"] .ag-skill-menu-btn {
+  border-left-color: rgba(99, 102, 241, 0.25);
+}
+
+.ag-skill-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  bottom: auto;
+  left: 0;
+  width: 280px;
+  max-width: min(300px, 88vw);
+  max-height: min(360px, calc(100vh - 280px));
+  overflow-y: auto;
+  padding: 10px;
+  border-radius: 12px;
+  background: var(--ag-popover-bg);
+  backdrop-filter: blur(16px) saturate(160%);
+  -webkit-backdrop-filter: blur(16px) saturate(160%);
+  border: 1px solid var(--ag-border);
+  box-shadow: var(--ag-shadow-card);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  z-index: 26;
+}
+
+.ag-skill-popover[hidden],
+.ag-skill-bind-form[hidden],
+.ag-skill-menu[hidden],
+.ag-skill-error[hidden] {
+  display: none;
+}
+
+.ag-skill-bind-form,
+.ag-skill-menu {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ag-skill-pop-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ag-text);
+}
+
+.ag-skill-pop-desc {
+  font-size: 10.5px;
+  line-height: 1.4;
+  color: var(--ag-muted);
+}
+
+.ag-skill-input {
+  width: 100%;
+  box-sizing: border-box;
+  height: 28px;
+  padding: 0 9px;
+  border-radius: 8px;
+  border: 1px solid var(--ag-border);
+  background: var(--ag-surface);
+  color: var(--ag-text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 11.5px;
+  outline: none;
+}
+
+.ag-skill-input:focus {
+  border-color: var(--ag-accent);
+  box-shadow: 0 0 0 2px var(--ag-accent-soft);
+}
+
+.ag-skill-error {
+  font-size: 10.5px;
+  color: #dc2626;
+  line-height: 1.35;
+}
+
+.ag-shell[data-theme="dark"] .ag-skill-error {
+  color: #fca5a5;
+}
+
+.ag-skill-bind-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding-top: 2px;
+}
+
+.ag-skill-init-btn {
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11px;
+}
+
+.ag-skill-danger-item {
+  color: #dc2626;
+}
+
+.ag-shell[data-theme="dark"] .ag-skill-danger-item {
+  color: #fca5a5;
+}
+
+.ag-file-chip.repo-bootstrap {
+  border-color: rgba(16, 185, 129, 0.35);
+  background: rgba(16, 185, 129, 0.1);
 }
 
 /* Input-area referenced workspace files quick bar */

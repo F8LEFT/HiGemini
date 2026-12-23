@@ -24,6 +24,27 @@ const SENSITIVE_BASENAME_RE =
 const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
 const WINDOWS_DRIVE_RE = /^[a-zA-Z]:(?:\/|$)/;
 const PROTOCOL_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//;
+const PARTNER_SKILL_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const MAX_PARTNER_SKILL_LEN = 64;
+
+/**
+ * Validates and normalizes a Gemini Partner Skill identifier.
+ * Strips optional leading `@` and/or `user:`, enforces strict lowercase slug
+ * format (`/^[a-z0-9]+(?:-[a-z0-9]+)*$/`, length <= 64), and fails closed (`null`)
+ * on invalid values without silently lowercasing uppercase input.
+ */
+export function normalizePartnerSkillName(raw) {
+  if (typeof raw !== 'string') return null;
+  const cleaned = raw
+    .trim()
+    .replace(/^@+/, '')
+    .replace(/^user:/i, '')
+    .replace(/^@+/, '')
+    .trim();
+  if (!cleaned || cleaned.length > MAX_PARTNER_SKILL_LEN) return null;
+  if (!PARTNER_SKILL_RE.test(cleaned)) return null;
+  return cleaned;
+}
 
 const RISK_CATEGORIES = Object.freeze([
   { key: 'l4Constitution', flag: 'touchesL4Constitution' },
@@ -180,6 +201,23 @@ export function validateAndNormalizeSddManifest(rawJson, options = {}) {
 
   const stackSummary = typeof rawJson.stackSummary === 'string' ? rawJson.stackSummary.trim() : '';
 
+  // --- partnerSkill (optional) ---
+  let partnerSkill = null;
+  if (rawJson.partnerSkill !== undefined && rawJson.partnerSkill !== null) {
+    if (typeof rawJson.partnerSkill === 'string' && rawJson.partnerSkill.trim() === '') {
+      partnerSkill = null;
+    } else {
+      const normalizedSkill = normalizePartnerSkillName(rawJson.partnerSkill);
+      if (normalizedSkill) {
+        partnerSkill = normalizedSkill;
+      } else {
+        warnings.push(
+          `Ignored invalid partnerSkill "${String(rawJson.partnerSkill)}" (expected lowercase slug /^[a-z0-9]+(?:-[a-z0-9]+)*$/, <= ${MAX_PARTNER_SKILL_LEN} chars).`
+        );
+      }
+    }
+  }
+
   // --- uiPrototype ---
   const rawUi = rawJson.uiPrototype && typeof rawJson.uiPrototype === 'object' && !Array.isArray(rawJson.uiPrototype)
     ? rawJson.uiPrototype
@@ -311,6 +349,7 @@ export function validateAndNormalizeSddManifest(rawJson, options = {}) {
       projectName,
       archetype,
       stackSummary,
+      partnerSkill,
       contextBundles,
       monitoredPaths,
       monitoredKeywords,

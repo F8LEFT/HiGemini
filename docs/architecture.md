@@ -37,8 +37,8 @@
                                             │ 原子持久化读写 & 按需快照调用
 +-------------------------------------------▼-------------------------------------------+
 | L2 全局运行态存储与系统辅助层 (state-and-daemon — ~/.gemini/hi-gemini/)               |
-|  ├── src/session-store.mjs        : sessions.json (2000 LRU, chatId 1:1 映射,         |
-|  │                                  lastSentPreset, sentBundleKeys, .tmp+rename 原子写)|
+|  ├── src/session-store.mjs        : sessions.json (2000 LRU, chatId 1:1 映射, workspacePrefs,  |
+|  │                                  lastSentPreset, sentBundleKeys, coldStartDismissed, 原子写)|
 |  └── src/clipboard-helper.mjs     : readClipboardSnapshot() 无状态读图、UTF-8 pbcopy、JXA      |
 |                                     文件/PNG 剪贴板写入及受护栏 OS CGEvent 点击/⌘V 触发          |
 +-------------------------------------------▲-------------------------------------------+
@@ -71,6 +71,7 @@
 
 ### 3.3 SDD 四路动态联动与 `/apply-gemini` 三路分诊
 - 当目标工作区存在 `.agents/sdd-manifest.json` 时，守护进程与 HUD 自动激活：① `@项目` 权威文档快捷包与按会话 `sentBundleKeys` 增量预挂；② Git 变更文件的 `L4宪章` / `核心域` / `契约` / `迁移` 风险标签；③ `👁️ 摘要` 基于 `gateCommands` 的 `[门禁]` 标签（`[排错]` 优先于 `[门禁]`）与红线词防误删保护；④ 发送端按 `executionWorkflow.layerOrder` 注入模块清单顺序提示。
+- **Partner Skill 冷启动与全局映射**：`.agents/sdd-manifest.json` 支持可选字段 `partnerSkill`（经 `normalizePartnerSkillName` 严格归一化校验）；非 SDD 项目或本地覆盖统一存放于 `~/.gemini/hi-gemini/sessions.json` 的 `workspacePrefs[workspaceRoot].partnerSkill`（零工作区污染），解析优先级为 `local > sdd > null`（显式空字符串可覆盖解绑）。新会话首轮满足 `!sentBundleKeys.includes('partnerSkill:' + name) && !coldStartDismissed` 时，HUD 默认点亮 `🧠 @<name>` 并在发送首部前置 `@<name>`（防重检测后记入 `sentBundleKeys` 并次轮自动复位；手动点灭则记录 `coldStartDismissed`，换绑/新建会话同步归零）。一旦本轮激活或已完成 `@<partnerSkill>` 冷启动，预设切换自动跳过默认预挂全量宪章包，仅保留手动勾选与校准挂载。
 - 左屏 `/apply-gemini` 技能根据工作区与收割文档特征自动执行三路路由：**宪章初始化落盘**、**SDD 工作区 L1–L4 分级施工**、或**普通非 SDD 项目直接执行清单**。
 
 ### 3.4 防风控 OS 级填送链路与诊断（BotGuard-Safe Fill & Diagnostics）

@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { normalizePartnerSkillName } from './sdd-manifest-schema.mjs';
 
 export function getGlobalBridgePaths() {
   const globalDir = process.env.HI_GEMINI_GLOBAL_DIR
@@ -143,6 +144,7 @@ function normalizeBindingEntry(entry) {
       sendCount: 0,
       lastSentPreset: null,
       sentBundleKeys: [],
+      coldStartDismissed: false,
       updatedAt: 0,
     };
   }
@@ -157,6 +159,7 @@ function normalizeBindingEntry(entry) {
         ? entry.lastSentPreset.trim()
         : null,
       sentBundleKeys: normalizeSentBundleKeys(entry.sentBundleKeys),
+      coldStartDismissed: Boolean(entry.coldStartDismissed),
       updatedAt: Number.isFinite(entry.updatedAt) ? entry.updatedAt : 0,
     };
   }
@@ -199,6 +202,9 @@ function writeBindingIntoMap(mapPath, conversationId, url, extra = {}) {
   const nextSentBundleKeys = extra.sentBundleKeys !== undefined
     ? normalizeSentBundleKeys(extra.sentBundleKeys)
     : (isChatChanged ? [] : normalizeSentBundleKeys(prev?.sentBundleKeys));
+  const nextColdStartDismissed = extra.coldStartDismissed !== undefined
+    ? Boolean(extra.coldStartDismissed)
+    : (isChatChanged ? false : Boolean(prev?.coldStartDismissed));
 
   const next = {
     url,
@@ -208,6 +214,7 @@ function writeBindingIntoMap(mapPath, conversationId, url, extra = {}) {
     sendCount: Number.isFinite(extra.sendCount) ? extra.sendCount : (prev?.sendCount ?? 0),
     lastSentPreset: nextLastSentPreset,
     sentBundleKeys: nextSentBundleKeys,
+    coldStartDismissed: nextColdStartDismissed,
     updatedAt: Number.isFinite(extra.updatedAt) ? extra.updatedAt : Date.now(),
   };
   safeMap[conversationId] = next;
@@ -326,15 +333,142 @@ export function readGlobalSessions() {
   const { sessionsPath } = getGlobalBridgePaths();
   const data = readJsonSafe(sessionsPath, null);
   if (!data || typeof data !== 'object' || Array.isArray(data)) {
-    return { lastActiveConversationId: '', sessions: {} };
+    return { lastActiveConversationId: '', sessions: {}, workspacePrefs: {} };
   }
   const sessions = data.sessions && typeof data.sessions === 'object' && !Array.isArray(data.sessions)
     ? data.sessions
     : {};
+  const workspacePrefs = data.workspacePrefs && typeof data.workspacePrefs === 'object' && !Array.isArray(data.workspacePrefs)
+    ? data.workspacePrefs
+    : {};
   return {
     lastActiveConversationId: typeof data.lastActiveConversationId === 'string' ? data.lastActiveConversationId : '',
     sessions,
+    workspacePrefs,
   };
+}
+
+export function normalizeWorkspacePrefKey(workspaceRoot) {
+  if (typeof workspaceRoot !== 'string') return '';
+  const trimmed = workspaceRoot.trim();
+  if (!trimmed) return '';
+  return path.resolve(trimmed);
+}
+
+export function getWorkspacePrefs(workspaceRoot) {
+  const key = normalizeWorkspacePrefKey(workspaceRoot);
+  if (!key) return null;
+  const { workspacePrefs } = readGlobalSessions();
+  const entry = workspacePrefs[key];
+  return entry && typeof entry === 'object' && !Array.isArray(entry) ? entry : null;
+}
+
+/**
+ * Sets, explicitly unbinds (`''`), or clears (`null`/`undefined`) the global
+ * `partnerSkill` override for a workspace inside `~/.gemini/hi-gemini/sessions.json`.
+ */
+export function setWorkspacePartnerSkill(workspaceRoot, value) {
+  const key = normalizeWorkspacePrefKey(workspaceRoot);
+  if (!key) return null;
+  const { sessionsPath } = getGlobalBridgePaths();
+  const state = readGlobalSessions();
+  const prefs = { ...(state.workspacePrefs || {}) };
+  const prev = prefs[key] && typeof prefs[key] === 'object' && !Array.isArray(prefs[key])
+    ? { ...prefs[key] }
+    : {};
+
+  if (value === null || value === undefined) {
+    delete prev.partnerSkill;
+    const remainingKeys = Object.keys(prev).filter((k) => k !== 'updatedAt');
+    if (remainingKeys.length === 0) {
+      delete prefs[key];
+    } else {
+      prev.updatedAt = Date.now();
+      prefs[key] = prev;
+    }
+    state.workspacePrefs = prefs;
+    writeJsonAtomic(sessionsPath, state);
+    return prefs[key] || null;
+  }
+
+  if (value === '') {
+    const next = { ...prev, partnerSkill: '', updatedAt: Date.now() };
+    prefs[key] = next;
+    state.workspacePrefs = prefs;
+    writeJsonAtomic(sessionsPath, state);
+    return next;
+  }
+
+  const normalized = normalizePartnerSkillName(value);
+  if (!normalized) {
+    throw new Error(`Invalid partnerSkill name: "${String(value)}"`);
+  }
+  const next = { ...prev, partnerSkill: normalized, updatedAt: Date.now() };
+  prefs[key] = next;
+  state.workspacePrefs = prefs;
+  writeJsonAtomic(sessionsPath, state);
+  return next;
+}
+
+/**
+ * Resolves the effective Partner Skill for a workspace with strict precedence:
+ *   `workspacePrefs[workspaceRoot].partnerSkill` > `sddManifest.partnerSkill` > `null`.
+ * An explicit empty string `''` in `workspacePrefs` acts as a local unbind overriding SDD.
+ */
+export function resolveEffectivePartnerSkill(workspaceRoot, sddManifest = null) {
+  const pref = getWorkspacePrefs(workspaceRoot);
+  if (pref && Object.prototype.hasOwnProperty.call(pref, 'partnerSkill')) {
+    if (pref.partnerSkill === '') {
+      return { partnerSkill: null, source: null, hasLocalOverride: true };
+    }
+    const localNormalized = normalizePartnerSkillName(pref.partnerSkill);
+    if (localNormalized) {
+      return { partnerSkill: localNormalized, source: 'local', hasLocalOverride: true };
+    }
+  }
+  const sddNormalized = normalizePartnerSkillName(sddManifest?.partnerSkill);
+  if (sddNormalized) {
+    return { partnerSkill: sddNormalized, source: 'sdd', hasLocalOverride: false };
+  }
+  return { partnerSkill: null, source: null, hasLocalOverride: false };
+}
+
+/**
+ * Persists `coldStartDismissed` for a conversation across both its bound session
+ * entry (`session_map.json`, if bound) and its global session record (`sessions.json`)
+ * so dismissals on unbound blank Gemini tabs survive until sent or reset.
+ */
+export function setGlobalSessionColdStartDismissed(conversationId, dismissed = true, workspaceRoot = '') {
+  if (!conversationId) return false;
+  const flag = Boolean(dismissed);
+  const existingBinding = getGlobalSessionBinding(conversationId);
+  if (existingBinding) {
+    setGlobalSessionBinding(conversationId, existingBinding.url, {
+      coldStartDismissed: flag,
+    });
+  }
+  const { sessionsPath } = getGlobalBridgePaths();
+  const state = readGlobalSessions();
+  const prev = state.sessions[conversationId];
+  if (prev && typeof prev === 'object') {
+    state.sessions[conversationId] = {
+      ...prev,
+      coldStartDismissed: flag,
+    };
+  } else if (!existingBinding) {
+    const wsRoot = normalizeWorkspacePrefKey(workspaceRoot);
+    state.sessions[conversationId] = {
+      conversationId,
+      transcriptPath: '',
+      workspaceRoot: wsRoot,
+      workspaceName: wsRoot ? path.basename(wsRoot) : '',
+      hookEventName: '',
+      coldStartDismissed: flag,
+      updatedAt: Date.now(),
+    };
+  }
+  writeJsonAtomic(sessionsPath, state);
+  return true;
 }
 
 export function upsertGlobalSession(record) {
@@ -349,6 +483,9 @@ export function upsertGlobalSession(record) {
     workspaceRoot,
     workspaceName: workspaceRoot ? path.basename(workspaceRoot) : (prev.workspaceName || ''),
     hookEventName: record.hookEventName || prev.hookEventName || '',
+    coldStartDismissed: record.coldStartDismissed !== undefined
+      ? Boolean(record.coldStartDismissed)
+      : Boolean(prev.coldStartDismissed),
     updatedAt: Number.isFinite(record.updatedAt) ? record.updatedAt : Date.now(),
   };
   state.sessions[record.conversationId] = entry;
@@ -395,6 +532,16 @@ export function clearGlobalSessionBinding(conversationId, workspaceRoot = '') {
     delete map[conversationId];
     writeJsonAtomic(sessionMapPath, map);
     removed = true;
+  }
+  // Reset unbound coldStartDismissed flag so newChat / unbind restores first-turn cold-start
+  const { sessionsPath } = getGlobalBridgePaths();
+  const globalState = readGlobalSessions();
+  if (globalState.sessions[conversationId]?.coldStartDismissed) {
+    globalState.sessions[conversationId] = {
+      ...globalState.sessions[conversationId],
+      coldStartDismissed: false,
+    };
+    writeJsonAtomic(sessionsPath, globalState);
   }
   const wsRoot = workspaceRoot || existing?.workspaceRoot || '';
   if (wsRoot) {
@@ -542,6 +689,7 @@ export function migrateWorkspaceBindingsToGlobal(workspaceRoot) {
         sendCount: item.sendCount || 0,
         lastSentPreset: item.lastSentPreset ?? null,
         sentBundleKeys: normalizeSentBundleKeys(item.sentBundleKeys),
+        coldStartDismissed: Boolean(item.coldStartDismissed),
         updatedAt: item.updatedAt || 0,
       };
     }
@@ -564,6 +712,7 @@ export function migrateWorkspaceBindingsToGlobal(workspaceRoot) {
         sendCount: winner.sendCount || 0,
         lastSentPreset: winner.lastSentPreset ?? null,
         sentBundleKeys: mergedSentBundleKeys,
+        coldStartDismissed: Boolean(winner.coldStartDismissed),
         updatedAt: winner.updatedAt || 0,
       };
     }

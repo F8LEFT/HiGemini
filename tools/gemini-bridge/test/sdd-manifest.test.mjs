@@ -9,6 +9,7 @@ import {
   classifyChangedFilesByManifest,
   loadWorkspaceSddManifest,
   matchGlobPattern,
+  normalizePartnerSkillName,
   sanitizeManifestRelPath,
   validateAndNormalizeSddManifest,
 } from '../src/sdd-manifest-schema.mjs';
@@ -351,4 +352,51 @@ test('session binding tracks sentBundleKeys incrementally and resets on chatId r
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
   }
+});
+
+test('normalizePartnerSkillName validates lowercase slugs and validateAndNormalizeSddManifest handles optional partnerSkill', () => {
+  assert.equal(normalizePartnerSkillName('hi-gemini-partner'), 'hi-gemini-partner');
+  assert.equal(normalizePartnerSkillName('@hi-gemini-partner'), 'hi-gemini-partner');
+  assert.equal(normalizePartnerSkillName('user:hi-gemini-partner'), 'hi-gemini-partner');
+  assert.equal(normalizePartnerSkillName('  @user:my-app-2  '), 'my-app-2');
+  assert.equal(normalizePartnerSkillName('a'), 'a');
+
+  // Fail closed on invalid formats (no silent lowercasing)
+  assert.equal(normalizePartnerSkillName(''), null);
+  assert.equal(normalizePartnerSkillName(null), null);
+  assert.equal(normalizePartnerSkillName(123), null);
+  assert.equal(normalizePartnerSkillName('HiGemini-Partner'), null);
+  assert.equal(normalizePartnerSkillName('bad_slug'), null);
+  assert.equal(normalizePartnerSkillName('-leading-dash'), null);
+  assert.equal(normalizePartnerSkillName('trailing-dash-'), null);
+  assert.equal(normalizePartnerSkillName('double--dash'), null);
+  assert.equal(normalizePartnerSkillName('../traversal'), null);
+  assert.equal(normalizePartnerSkillName('has space'), null);
+  assert.equal(normalizePartnerSkillName('a'.repeat(65)), null);
+  assert.equal(normalizePartnerSkillName('a'.repeat(64)), 'a'.repeat(64));
+
+  const base = {
+    schemaVersion: '1.0',
+    projectName: 'Demo',
+    archetype: 'plugin-or-cli',
+    uiPrototype: { enabled: false, carrier: 'none' },
+  };
+
+  // Omitted stays backward-compatible with null and zero warnings
+  const omitted = validateAndNormalizeSddManifest(base);
+  assert.equal(omitted.valid, true);
+  assert.equal(omitted.manifest.partnerSkill, null);
+  assert.deepEqual(omitted.warnings, []);
+
+  // Valid value normalized cleanly
+  const valid = validateAndNormalizeSddManifest({ ...base, partnerSkill: '@user:demo-partner' });
+  assert.equal(valid.valid, true);
+  assert.equal(valid.manifest.partnerSkill, 'demo-partner');
+  assert.deepEqual(valid.warnings, []);
+
+  // Invalid value fails closed to null with explicit warning
+  const invalid = validateAndNormalizeSddManifest({ ...base, partnerSkill: 'Bad_Skill' });
+  assert.equal(invalid.valid, true);
+  assert.equal(invalid.manifest.partnerSkill, null);
+  assert.ok(invalid.warnings.some((w) => w.includes('partnerSkill')));
 });

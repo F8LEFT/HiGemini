@@ -18,7 +18,10 @@ import {
   readActiveSession,
   readGlobalSessions,
   readJsonSafe,
+  resolveEffectivePartnerSkill,
   setGlobalSessionBinding,
+  setGlobalSessionColdStartDismissed,
+  setWorkspacePartnerSkill,
   shortId,
   writeJsonAtomic,
 } from './session-store.mjs';
@@ -40,7 +43,7 @@ import { sendToGemini } from './gemini-sender.mjs';
 import { harvestLatestResponse } from './gemini-harvester.mjs';
 import { deliverHandoff } from './antigravity-injector.mjs';
 import { listSmartWorkspaceFiles } from './workspace-bundler.mjs';
-import { classifyChangedFilesByManifest, loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
+import { classifyChangedFilesByManifest, loadWorkspaceSddManifest, normalizePartnerSkillName } from './sdd-manifest-schema.mjs';
 import { createSddInitAttachmentFile, buildSddInitPayload } from './repo-inspector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -260,8 +263,8 @@ const RISK_CATEGORY_LABELS = {
   migrations: '迁移',
 };
 
-function buildHudSddSummary(targetWsRoot, sentBundleKeys = []) {
-  const loaded = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
+function buildHudSddSummary(targetWsRoot, sentBundleKeys = [], preloaded = null) {
+  const loaded = preloaded || loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
   const manifest = loaded.manifest;
   return {
     initialized: loaded.initialized,
@@ -270,6 +273,8 @@ function buildHudSddSummary(targetWsRoot, sentBundleKeys = []) {
     projectName: manifest?.projectName || path.basename(targetWsRoot || ''),
     archetype: manifest?.archetype || '',
     stackSummary: manifest?.stackSummary || '',
+    partnerSkill: manifest?.partnerSkill || null,
+    hasSpecsReadme: Boolean(targetWsRoot && fs.existsSync(path.join(targetWsRoot, 'specs', 'README.md'))),
     contextBundles: manifest?.contextBundles || {},
     uiPrototype: manifest?.uiPrototype || null,
     monitoredKeywords: manifest?.monitoredKeywords || null,
@@ -285,6 +290,15 @@ function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, expli
   const resolved = resolveSessionForPage(defaultWorkspaceRoot, page, explicitUrl, openPages, liveHint);
   const targetWsRoot = resolved.workspaceRoot || defaultWorkspaceRoot;
   const sentBundleKeys = Array.isArray(resolved.binding?.sentBundleKeys) ? resolved.binding.sentBundleKeys : [];
+  const loadedSdd = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: true });
+  const skillInfo = resolveEffectivePartnerSkill(targetWsRoot, loadedSdd.manifest);
+  const partnerSkill = skillInfo.partnerSkill;
+  const partnerSkillColdStarted = Boolean(
+    partnerSkill && sentBundleKeys.includes(`partnerSkill:${partnerSkill}`)
+  );
+  const coldStartDismissed = resolved.binding
+    ? Boolean(resolved.binding.coldStartDismissed)
+    : Boolean(resolved.conversationId && readGlobalSessions().sessions?.[resolved.conversationId]?.coldStartDismissed);
   // Strict isolation in Mode A: side-pane tabs only know their own owning conversationId.
   const availableSessions = runtime.mode === 'A'
     ? []
@@ -306,7 +320,11 @@ function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, expli
     boundChatId: resolved.binding?.chatId || '',
     lastSentPreset: resolved.binding?.lastSentPreset ?? null,
     sentBundleKeys,
-    sddStatus: buildHudSddSummary(targetWsRoot, sentBundleKeys),
+    partnerSkill,
+    partnerSkillSource: skillInfo.source,
+    partnerSkillColdStarted,
+    coldStartDismissed,
+    sddStatus: buildHudSddSummary(targetWsRoot, sentBundleKeys, loadedSdd),
     isLockedToPage: Boolean(resolved.isLockedToPage),
     availableSessions,
     defaultTurns: config.transcript?.defaultTurns ?? 3,
@@ -440,6 +458,8 @@ export async function startBridge(options = {}) {
       projectName: manifest?.projectName || path.basename(targetWsRoot || ''),
       archetype: manifest?.archetype || '',
       stackSummary: manifest?.stackSummary || '',
+      partnerSkill: manifest?.partnerSkill || null,
+      hasSpecsReadme: Boolean(targetWsRoot && fs.existsSync(path.join(targetWsRoot, 'specs', 'README.md'))),
       contextBundles: manifest?.contextBundles || {},
       uiPrototype: manifest?.uiPrototype || null,
       monitoredKeywords: manifest?.monitoredKeywords || null,
@@ -514,11 +534,17 @@ export async function startBridge(options = {}) {
         };
       }
       const targetWsRoot = targetRec?.workspaceRoot || resolved.workspaceRoot || workspaceRoot;
+      const existingBinding = getGlobalSessionBinding(targetId);
+      const isChatChanged = Boolean(existingBinding?.chatId && existingBinding.chatId !== chatId);
       setGlobalSessionBinding(targetId, targetUrl, {
         chatId,
         transcriptPath: targetRec?.transcriptPath || resolved.transcriptPath || '',
         workspaceRoot: targetWsRoot,
+        ...(isChatChanged ? { coldStartDismissed: false } : {}),
       });
+      if (isChatChanged) {
+        setGlobalSessionColdStartDismissed(targetId, false, targetWsRoot);
+      }
       if (page) pagePinnedSessions.set(page, targetId);
       const state = getInitialState(page);
       if (page) lastPushedStateJson.set(page, JSON.stringify(state));
@@ -593,6 +619,56 @@ export async function startBridge(options = {}) {
       const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
       const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
       return createSddInitAttachmentFile(targetWsRoot, { tmpDir: globalPaths.tmpDir });
+    },
+
+    setPartnerSkill: async ({ page, data }) => {
+      const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
+      const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      const isUnbind = Boolean(data?.unbind) || data?.partnerSkill === '' || data?.partnerSkill === null;
+      if (isUnbind) {
+        const loadedSdd = loadWorkspaceSddManifest(targetWsRoot, { checkExistence: false });
+        const hasSddSkill = Boolean(normalizePartnerSkillName(loadedSdd.manifest?.partnerSkill));
+        setWorkspacePartnerSkill(targetWsRoot, hasSddSkill ? '' : null);
+        const state = getInitialState(page);
+        if (page) lastPushedStateJson.set(page, JSON.stringify(state));
+        await broadcastState(true);
+        return {
+          ok: true,
+          state,
+          partnerSkill: null,
+          message: '已解绑当前工作区的 Partner Skill',
+        };
+      }
+      const normalized = normalizePartnerSkillName(data?.partnerSkill);
+      if (!normalized) {
+        return {
+          ok: false,
+          state: getInitialState(page),
+          message: 'Skill 名称格式无效：仅支持小写字母、数字和连字符（≤64 字符）',
+        };
+      }
+      setWorkspacePartnerSkill(targetWsRoot, normalized);
+      const state = getInitialState(page);
+      if (page) lastPushedStateJson.set(page, JSON.stringify(state));
+      await broadcastState(true);
+      return {
+        ok: true,
+        state,
+        partnerSkill: normalized,
+        message: `🧠 已绑定工作区 Skill：@${normalized}`,
+      };
+    },
+
+    setColdStartDismissed: async ({ page, data }) => {
+      const resolved = resolveSessionForPage(workspaceRoot, page, data?.pageUrl || '', getOpenGeminiPages(), getLiveAntigravityConversation(runtime));
+      const targetWsRoot = resolved.workspaceRoot || workspaceRoot;
+      const dismissed = data?.dismissed === undefined ? true : Boolean(data.dismissed);
+      if (resolved.conversationId) {
+        setGlobalSessionColdStartDismissed(resolved.conversationId, dismissed, targetWsRoot);
+      }
+      const state = getInitialState(page);
+      if (page) lastPushedStateJson.set(page, JSON.stringify(state));
+      return { ok: true, state };
     },
 
     listWorkspaceFiles: async ({ page, data }) => {

@@ -47,8 +47,9 @@
 
 1. **研发记录统一脱敏转附件**
    - 凡勾选 `>= 1` 条近期反重力日志，一律经 `context-sanitizer.mjs` 脱敏（剥离零宽字符、折叠回传祈使句、中性化本地端口/PID/DOM 探查词、防反引号嵌套）后导出为 `recent-dev-notes-<ts>.md` 附件上传，保持主提问框纯净（仅在 10 个附件槽占满时降级内联）。
-2. **温和第一人称跨预设衔接**
+2. **温和第一人称跨预设衔接与冷启动减负**
    - 模式补充说明采用自然第一人称协作措辞（避免系统级强祈使句触发网页端外层分类器误拦）；基于 `lastSentPreset` 与 `sentBundleKeys` 实现「首轮注入 → 同预设连续追问不复读 → 中途切预设自动补转场说明与增量宪章包」。
+   - 当工作区已配置 `partnerSkill` 且本轮激活 `@<partnerSkill>` 或当前会话 `sentBundleKeys` 已记录 `'partnerSkill:' + name` 时，预设切换免除默认预挂全量 `workspace-context-*.md` 宪章包（保留 `@项目` 手动勾选与校准挂载）。
 3. **原图/SVG/Canvas 无损收割**
    - 收割定稿须等待流式生成稳态后锁定最后一条回复，绕过半屏视口缩放直接提取原始全尺寸 PNG/SVG、右侧 Canvas 产物与 GFM Markdown 落盘至 `.antigravity/specs/`。
 4. **防风控 OS 级真实填送与自由提问默认态（BotGuard-Safe OS Fill & Free-Chat Default）**

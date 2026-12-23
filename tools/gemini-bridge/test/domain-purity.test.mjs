@@ -97,11 +97,13 @@ test('AGENTS.md stays within the <= 30-line context budget and .agents/sdd-manif
   const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'));
   assert.equal(manifest.schemaVersion, '1.0');
   assert.equal(manifest.uiPrototype?.enabled, false);
+  assert.equal(manifest.partnerSkill, 'hi-gemini-partner');
 
   const loaded = loadWorkspaceSddManifest(repoRoot, { checkExistence: true });
   assert.equal(loaded.initialized, true);
   assert.deepEqual(loaded.errors, []);
   assert.deepEqual(loaded.warnings, []);
+  assert.equal(loaded.manifest.partnerSkill, 'hi-gemini-partner');
   assert.equal(loaded.manifest.contextBundles.constitution.files.length, 3);
   assert.equal(loaded.manifest.contextBundles.specTemplates.files.length, 2);
   assert.equal(loaded.manifest.contextBundles.design, undefined);

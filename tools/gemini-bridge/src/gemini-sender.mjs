@@ -7,15 +7,16 @@ import {
   getSessionBinding,
   incrementGlobalSessionSendCount,
   incrementSessionSendCount,
+  resolveEffectivePartnerSkill,
   setGlobalSessionBinding,
   setSessionBinding,
   writeSendDebugSnapshot,
   writeSendNetworkSnapshot,
 } from './session-store.mjs';
 import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } from './transcript-parser.mjs';
-import { createWorkspaceBundleFile } from './workspace-bundler.mjs';
+import { createRepoBootstrapFile, createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
-import { loadWorkspaceSddManifest } from './sdd-manifest-schema.mjs';
+import { loadWorkspaceSddManifest, normalizePartnerSkillName } from './sdd-manifest-schema.mjs';
 import { triggerOsClickAt, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile, writeClipboardText } from './clipboard-helper.mjs';
 
 export function extractGeminiChatId(url) {
@@ -161,6 +162,28 @@ export function buildManifestGuidanceSuffix({ intentModeId = 'none', geminiTool 
   return clauses.join('');
 }
 
+function escapePartnerSkillRegex(str) {
+  return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Prepends `@<partnerSkill>` to a prompt unless the exact standalone mention
+ * already appears in the prompt body.
+ */
+export function prependPartnerSkillMention(promptText, partnerSkill) {
+  const body = String(promptText || '');
+  const skill = normalizePartnerSkillName(partnerSkill);
+  if (!skill) return body;
+  const escaped = escapePartnerSkillRegex(skill);
+  const standaloneRe = new RegExp(
+    `(^|[\\s([{"'（【「『,，;；:：])@${escaped}(?=$|[\\s)\\]}"'）】」』,，.。;；:：!?！？])`
+  );
+  if (standaloneRe.test(body)) {
+    return body;
+  }
+  return body.trim().length > 0 ? `@${skill}\n\n${body}` : `@${skill}`;
+}
+
 /**
  * Renders either firstTurnTemplate or followUpTemplate from prompts.json.
  */
@@ -177,6 +200,8 @@ export function buildPrompt(promptsConfig, options = {}) {
     geminiTool = '',
     manifest = null,
     contextAttachedFilename = '',
+    partnerSkill = null,
+    usePartnerSkill = false,
   } = options;
 
   const isFreeMode = !intentModeId || String(intentModeId).trim().toLowerCase() === 'none';
@@ -250,7 +275,11 @@ export function buildPrompt(promptsConfig, options = {}) {
     }
   }
 
-  return rendered.replace(/\n{3,}/g, '\n\n').trim();
+  const normalized = rendered.replace(/\n{3,}/g, '\n\n').trim();
+  if (usePartnerSkill && partnerSkill) {
+    return prependPartnerSkillMention(normalized, partnerSkill);
+  }
+  return normalized;
 }
 
 /**
@@ -2165,7 +2194,7 @@ async function clickSendOrEnter(page, selectors, timeoutMs = 5000, options = {})
   return { sentVia: 'Enter' };
 }
 
-function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptPath, timeoutMs, onBound, syncGlobal = false, lastSentPreset = null, sentBundleKeys = []) {
+function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptPath, timeoutMs, onBound, syncGlobal = false, lastSentPreset = null, sentBundleKeys = [], coldStartDismissed = undefined) {
   if (!conversationId) return;
   const start = Date.now();
   const timer = setInterval(() => {
@@ -2184,6 +2213,7 @@ function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptP
         sendCount: 1,
         ...(typeof lastSentPreset === 'string' && lastSentPreset.trim() ? { lastSentPreset: lastSentPreset.trim() } : {}),
         ...(Array.isArray(sentBundleKeys) && sentBundleKeys.length > 0 ? { sentBundleKeys } : {}),
+        ...(coldStartDismissed !== undefined ? { coldStartDismissed: Boolean(coldStartDismissed) } : {}),
       };
       const binding = syncGlobal
         ? setGlobalSessionBinding(conversationId, url, extra)
@@ -2309,15 +2339,26 @@ export async function sendToGemini(page, payload, deps) {
     workspaceAttachmentPaths
   );
 
+  const includeGitPulse = rawTextOverride === null && Boolean(payload?.includeGitPulse);
   let bundleFile = null;
   if (workspaceFiles.length > 0 || includeGitDiff) {
     bundleFile = await createWorkspaceBundleFile(workspaceRoot, {
       filePaths: workspaceFiles,
       includeGitDiff,
+      includeGitPulse,
     });
   }
 
-  const preContextSlots = attachments.length + resolvedWorkspaceAttachments.length + (bundleFile ? 1 : 0);
+  const includeRepoBootstrap = rawTextOverride === null && Boolean(payload?.includeRepoBootstrap);
+  let repoBootstrapFile = null;
+  if (includeRepoBootstrap) {
+    repoBootstrapFile = createRepoBootstrapFile(workspaceRoot);
+  }
+
+  const preContextSlots = attachments.length
+    + resolvedWorkspaceAttachments.length
+    + (bundleFile ? 1 : 0)
+    + (repoBootstrapFile ? 1 : 0);
   if (preContextSlots > 10) {
     throw new Error('单次最多附带 10 个附件，请移除部分附件后再发送');
   }
@@ -2333,12 +2374,24 @@ export async function sendToGemini(page, payload, deps) {
     : null;
   const currentPreset = String(payload?.intentModeId || 'none').trim() || 'none';
   const presetToPersist = rawTextOverride === null ? currentPreset : null;
-  const sentBundleKeysToPersist = rawTextOverride === null && Array.isArray(payload?.sentBundleKeys)
-    ? payload.sentBundleKeys.filter((k) => typeof k === 'string' && k.trim())
-    : [];
   const activeSddManifest = deps.sddManifest !== undefined
     ? deps.sddManifest
     : (loadWorkspaceSddManifest(workspaceRoot, { checkExistence: false }).manifest || null);
+  const requestedUsePartnerSkill = rawTextOverride === null && Boolean(payload?.usePartnerSkill);
+  const effectivePartnerSkill = requestedUsePartnerSkill
+    ? (normalizePartnerSkillName(payload?.partnerSkill) || resolveEffectivePartnerSkill(workspaceRoot, activeSddManifest).partnerSkill)
+    : null;
+  const usePartnerSkill = Boolean(requestedUsePartnerSkill && effectivePartnerSkill);
+  const coldStartDismissedToPersist = usePartnerSkill
+    ? false
+    : (payload?.coldStartDismissed === true ? true : undefined);
+  const sentBundleKeysRaw = rawTextOverride === null && Array.isArray(payload?.sentBundleKeys)
+    ? payload.sentBundleKeys.filter((k) => typeof k === 'string' && k.trim())
+    : [];
+  const sentBundleKeysToPersist = Array.from(new Set([
+    ...sentBundleKeysRaw,
+    ...(usePartnerSkill ? [`partnerSkill:${effectivePartnerSkill}`] : []),
+  ]));
   const hasImageAttachments = attachments.some((a) => {
     return a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/');
   }) || resolvedWorkspaceAttachments.some((f) => f.isImage);
@@ -2376,6 +2429,7 @@ export async function sendToGemini(page, payload, deps) {
     const rawThreshold = config.sender?.contextAsFileThreshold;
     const threshold = rawThreshold === undefined || rawThreshold === null ? 0 : Number(rawThreshold);
     const alreadyUsingFileChannel = Boolean(bundleFile)
+      || Boolean(repoBootstrapFile)
       || resolvedWorkspaceAttachments.length > 0
       || attachments.some((a) => {
         return !(a.isImage !== undefined ? Boolean(a.isImage) : String(a.mimeType || '').startsWith('image/'));
@@ -2414,10 +2468,12 @@ export async function sendToGemini(page, payload, deps) {
       geminiTool,
       manifest: activeSddManifest,
       contextAttachedFilename: attachedName,
+      partnerSkill: effectivePartnerSkill,
+      usePartnerSkill,
     });
   }
 
-  const extraDocFiles = [bundleFile, contextNotesFile, ...resolvedWorkspaceAttachments].filter(Boolean);
+  const extraDocFiles = [bundleFile, repoBootstrapFile, contextNotesFile, ...resolvedWorkspaceAttachments].filter(Boolean);
 
   const debugSnapshot = {
     timestamp: new Date().toISOString(),
@@ -2427,6 +2483,9 @@ export async function sendToGemini(page, payload, deps) {
     intentModeId: currentPreset,
     lastSentPreset: directiveState.lastSentPreset,
     isPresetSwitch: directiveState.isPresetSwitch,
+    partnerSkill: effectivePartnerSkill || null,
+    usePartnerSkill,
+    repoBootstrapFile: repoBootstrapFile ? { filename: repoBootstrapFile.filename, size: repoBootstrapFile.size } : null,
     geminiTool,
     requestedTurns,
     selectedTurnIds,
@@ -2620,6 +2679,7 @@ export async function sendToGemini(page, payload, deps) {
             sendCount: 1,
             ...(presetToPersist ? { lastSentPreset: presetToPersist } : {}),
             ...(sentBundleKeysToPersist.length > 0 ? { sentBundleKeys: sentBundleKeysToPersist } : {}),
+            ...(coldStartDismissedToPersist !== undefined ? { coldStartDismissed: coldStartDismissedToPersist } : {}),
           };
           if (syncGlobal) {
             setGlobalSessionBinding(conversationId, page.url(), extra);
@@ -2639,7 +2699,8 @@ export async function sendToGemini(page, payload, deps) {
             },
             syncGlobal,
             presetToPersist,
-            sentBundleKeysToPersist
+            sentBundleKeysToPersist,
+            coldStartDismissedToPersist
           );
         }
       }
@@ -2672,7 +2733,9 @@ export async function sendToGemini(page, payload, deps) {
     }
 
     const parts = [];
+    if (usePartnerSkill) parts.push(`已唤醒 @${effectivePartnerSkill}`);
     if (uploadResult.count > 0) parts.push(`含 ${uploadResult.count} 个附件`);
+    if (repoBootstrapFile) parts.push('含仓库概览');
     if (contextNotesFile) parts.push('含背景文档');
     if (geminiTool) parts.push(toolActivated ? `已开启 ${geminiTool}` : `未自动匹配 ${geminiTool} 按钮`);
     const warnSuffix = uploadResult.settled === false ? '（部分附件仍在上传，请留意 Gemini 状态）' : '';

@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, prependPartnerSkillMention, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -3184,6 +3184,141 @@ test('sendToGemini in fill-only osPaste mode uploads images and files via 1-clic
     else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
     if (prevDebugEnv === undefined) delete process.env.HI_GEMINI_NETWORK_DEBUG;
     else process.env.HI_GEMINI_NETWORK_DEBUG = prevDebugEnv;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('prependPartnerSkillMention and buildPrompt handle @skill prefixing, deduplication, and non-collision', () => {
+  assert.equal(
+    prependPartnerSkillMention('帮我看下架构', 'hi-gemini-partner'),
+    '@hi-gemini-partner\n\n帮我看下架构'
+  );
+  // Standalone mention already present -> do not duplicate
+  assert.equal(
+    prependPartnerSkillMention('@hi-gemini-partner 你好', 'hi-gemini-partner'),
+    '@hi-gemini-partner 你好'
+  );
+  assert.equal(
+    prependPartnerSkillMention('参考（@hi-gemini-partner）分析', 'hi-gemini-partner'),
+    '参考（@hi-gemini-partner）分析'
+  );
+  // Non-collision with longer skill slug or email-like token
+  assert.equal(
+    prependPartnerSkillMention('看看 @hi-gemini-partner-v2 和 foo@hi-gemini-partner', 'hi-gemini-partner'),
+    '@hi-gemini-partner\n\n看看 @hi-gemini-partner-v2 和 foo@hi-gemini-partner'
+  );
+
+  const built = buildPrompt(PROMPTS, {
+    intentModeId: 'none',
+    userInput: '新会话测试',
+    partnerSkill: '@hi-gemini-partner',
+    usePartnerSkill: true,
+  });
+  assert.equal(built, '@hi-gemini-partner\n\n新会话测试');
+});
+
+test('sendToGemini cold-starts with @partnerSkill, persists sentBundleKeys, and attaches repo-bootstrap', async () => {
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-skill-send-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-skill-send-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    fs.writeFileSync(path.join(tmpWs, 'README.md'), '# Skill Test Repo\n', 'utf8');
+    setSessionBinding(tmpWs, 'conv-skill-1', 'https://gemini.google.com/app/chatSkill1', {
+      workspaceRoot: tmpWs,
+      sendCount: 0,
+      sentBundleKeys: [],
+    });
+
+    const pastedFiles = [];
+    let copiedText = '';
+    let previewCount = 0;
+    const prevDoc = globalThis.document;
+    const fakeInputEl = {
+      contains: () => true,
+      getBoundingClientRect: () => ({ left: 10, top: 10, right: 210, bottom: 50, width: 200, height: 40 }),
+    };
+    globalThis.document = { activeElement: fakeInputEl };
+    try {
+      const page = {
+        url: () => 'https://gemini.google.com/app/chatSkill1',
+        isClosed: () => false,
+        on: () => {},
+        off: () => {},
+        locator: (sel) => ({
+          first() { return this; },
+          async count() { return sel.includes('contenteditable') ? 1 : 0; },
+          async isVisible() { return sel.includes('contenteditable'); },
+          async boundingBox() { return { x: 10, y: 10, width: 200, height: 40 }; },
+          async evaluate(fn) { return fn(fakeInputEl); },
+        }),
+        evaluate: async () => ({ previewCount, loadingCount: 0, errorCount: 0, scoped: true }),
+      };
+
+      const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+      const res = await sendToGemini(
+        page,
+        {
+          intentModeId: 'none',
+          userInput: '请帮我初始化 Skill',
+          partnerSkill: 'demo-partner',
+          usePartnerSkill: true,
+          includeRepoBootstrap: true,
+          viewportOrigin: { x: 100, y: 100 },
+        },
+        {
+          workspaceRoot: tmpWs,
+          config: {
+            modeB: { appUrl: 'https://gemini.google.com/app' },
+            sender: {
+              autoSubmit: false,
+              osPaste: true,
+              osPasteFocusSettleMs: 0,
+              osPasteFileDetectMs: 50,
+              osPastePollMs: 10,
+              uploadSettleBufferMs: 0,
+              minNetworkObserveMs: 0,
+            },
+          },
+          selectors,
+          promptsConfig: PROMPTS,
+          activeSession: { conversationId: 'conv-skill-1', transcriptPath: '' },
+          syncGlobal: false,
+          platform: 'darwin',
+          writeClipboardFilePaths: async (paths) => {
+            pastedFiles.push(...paths);
+            return true;
+          },
+          triggerOsClickAt: async () => ({ ok: true, frontmostApp: 'Antigravity', needsAccessibilityPermission: false }),
+          triggerOsPasteShortcut: async () => {
+            previewCount += 1;
+            return { ok: true, reason: 'pasted', frontmostApp: 'Antigravity', method: 'os_key_code_cmd_v', clicked: false, needsAccessibilityPermission: false };
+          },
+          writeClipboardText: async (txt) => {
+            copiedText = txt;
+            return true;
+          },
+        }
+      );
+
+      assert.equal(res.ok, true);
+      assert.ok(copiedText.startsWith('@demo-partner\n\n请帮我初始化 Skill'));
+      assert.ok(pastedFiles.some((p) => path.basename(p).startsWith('repo-bootstrap-')));
+      assert.deepEqual(getSessionBinding(tmpWs, 'conv-skill-1')?.sentBundleKeys, ['partnerSkill:demo-partner']);
+
+      const { lastSendDebugPath } = getGlobalBridgePaths();
+      const debugSnap = JSON.parse(fs.readFileSync(lastSendDebugPath, 'utf8'));
+      assert.equal(debugSnap.partnerSkill, 'demo-partner');
+      assert.equal(debugSnap.usePartnerSkill, true);
+      assert.ok(debugSnap.repoBootstrapFile?.filename?.startsWith('repo-bootstrap-'));
+    } finally {
+      globalThis.document = prevDoc;
+    }
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
     fs.rmSync(tmpWs, { recursive: true, force: true });
     fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }

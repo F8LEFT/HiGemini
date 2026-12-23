@@ -663,3 +663,65 @@ test('writeClipboardFilePaths and writeClipboardImageFile pass paths via JXA arg
     false
   );
 });
+
+test('hud.html and hud.js expose Partner Skill cold-start controls and pass lifecycle fields safely', () => {
+  const html = fs.readFileSync(path.join(HUD_DIR, 'hud.html'), 'utf8');
+  const ast = parseHtmlToAst(html);
+  const ids = new Set();
+  const walk = (node) => {
+    if (!node || typeof node !== 'object') return;
+    if (node.attrs && node.attrs.id) ids.add(node.attrs.id);
+    if (Array.isArray(node.children)) node.children.forEach(walk);
+  };
+  walk(ast);
+
+  for (const id of [
+    'ag-skill-wrap',
+    'ag-skill-pill-group',
+    'ag-skill-main-btn',
+    'ag-skill-menu-btn',
+    'ag-skill-popover',
+    'ag-skill-name-input',
+    'ag-skill-save-btn',
+    'ag-skill-init-btn',
+    'ag-skill-act-distill',
+    'ag-skill-act-calibrate',
+    'ag-skill-act-handoff',
+    'ag-skill-act-reinit',
+    'ag-skill-act-rename',
+    'ag-skill-act-unbind',
+  ]) {
+    assert.ok(ids.has(id), `Expected Partner Skill DOM id in hud.html AST: ${id}`);
+  }
+
+  const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
+  const handleSendMatch = js.match(/async function handleSend\(\)\s*\{([\s\S]*?)\n  \}\n\n  async function handleHarvest/);
+  assert.ok(handleSendMatch, 'handleSend -> handleHarvest boundary must stay intact');
+  const body = handleSendMatch[1];
+  assert.ok(body.includes('partnerSkill: draftPartnerSkill'));
+  assert.ok(body.includes('usePartnerSkill: draftUsePartnerSkill'));
+  assert.ok(body.includes('includeRepoBootstrap: draftIncludeRepoBootstrap'));
+  assert.ok(body.includes('includeGitPulse: draftIncludeGitPulse'));
+  assert.ok(body.includes('setSkillPopoverOpen(false)'));
+  assert.ok(js.includes('state.usePartnerSkill || state.partnerSkillColdStarted'));
+  assert.ok(js.includes("rpc('setPartnerSkill'"));
+  assert.ok(js.includes("rpc('setColdStartDismissed'"));
+
+  // Verify Golden 4-file pack, init vs reinit split, and Gotchas preservation wording
+  assert.ok(js.includes("state.workspaceFiles.push('specs/README.md')"), 'attachSkillArchitectureContext must append specs/README.md when hasSpecsReadme is true');
+  assert.ok(js.includes("prefillSkillLifecyclePrompt('reinit')"), '#ag-skill-act-reinit must route to reinit mode');
+  const reinitBranch = js.match(/else if \(kind === 'reinit'\) \{([\s\S]*?)\n    \} else if \(kind === 'distill'\)/);
+  assert.ok(reinitBranch, 'reinit branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(reinitBranch[1].includes('state.usePartnerSkill = true'), 'reinit must prefix @<skillName>');
+  assert.ok(reinitBranch[1].includes('保留旧版有效 Gotchas'), 'reinit must preserve existing Gotchas');
+  assert.ok(reinitBranch[1].includes('请勿抄进'), 'reinit must forbid copying git commit logs into SKILL.md');
+
+  const initBranch = js.match(/if \(kind === 'init'\) \{([\s\S]*?)\n    \} else if \(kind === 'reinit'\)/);
+  assert.ok(initBranch, 'init branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(initBranch[1].includes('state.usePartnerSkill = false'), 'first-time init must NOT prefix nonexistent @<skillName>');
+
+  const calibrateBranch = js.match(/else if \(kind === 'calibrate'\) \{([\s\S]*?)\n    \} else if \(kind === 'handoff'\)/);
+  assert.ok(calibrateBranch, 'calibrate branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(calibrateBranch[1].includes('保留旧版有效 Gotchas'), 'calibrate must preserve existing Gotchas');
+  assert.ok(calibrateBranch[1].includes('请勿把提交流水写入'), 'calibrate must forbid writing git commit logs into SKILL.md');
+});

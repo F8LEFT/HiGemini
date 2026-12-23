@@ -5,9 +5,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
+  createRepoBootstrapFile,
   createWorkspaceBundleFile,
+  getWorkspaceGitPulseSync,
   listRecentWorkspaceFiles,
   listSmartWorkspaceFiles,
+  shouldSkipPresetAutoBundles,
 } from '../src/workspace-bundler.mjs';
 
 test('listRecentWorkspaceFiles ignores node_modules/.git/binaries, filters query, and sorts newest first', () => {
@@ -207,6 +210,94 @@ test('createWorkspaceBundleFile neutralizes governance docs while leaving regula
     // Regular source file stays 100% untouched
     assert.ok(appSection.includes("export const FORBIDDEN_RULE = '严禁';"));
     assert.ok(appSection.includes("export const TAG = 'Non-Negotiable';"));
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('createRepoBootstrapFile writes sanitized overview to global tmpDir without touching workspace and shouldSkipPresetAutoBundles works', () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bootstrap-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-bootstrap-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'plain-app', scripts: { test: 'node --test' } }), 'utf8');
+    fs.writeFileSync(
+      path.join(ws, 'README.md'),
+      '# Plain App\n\nLocal endpoint http://127.0.0.1:19222/json/version should be neutralized.\n',
+      'utf8'
+    );
+
+    const boot = createRepoBootstrapFile(ws, { now: 1700000000999 });
+    assert.equal(boot.filename, 'repo-bootstrap-1700000000999.md');
+    assert.equal(boot.hasReadme, true);
+    assert.ok(boot.filePath.startsWith(path.join(tmpGlobal, 'tmp')));
+    assert.equal(fs.existsSync(path.join(ws, '.antigravity')), false, 'must NOT pollute workspace');
+
+    const content = fs.readFileSync(boot.filePath, 'utf8');
+    assert.ok(content.includes('【静态参考归档声明】'));
+    assert.ok(content.includes('plain-app'));
+    assert.ok(content.includes('# Plain App'));
+    assert.equal(content.includes('127.0.0.1:19222'), false);
+
+    assert.equal(shouldSkipPresetAutoBundles({ partnerSkill: null, usePartnerSkill: true, partnerSkillColdStarted: true }), false);
+    assert.equal(shouldSkipPresetAutoBundles({ partnerSkill: 'my-partner', usePartnerSkill: false, partnerSkillColdStarted: false }), false);
+    assert.equal(shouldSkipPresetAutoBundles({ partnerSkill: 'my-partner', usePartnerSkill: true, partnerSkillColdStarted: false }), true);
+    assert.equal(shouldSkipPresetAutoBundles({ partnerSkill: 'my-partner', usePartnerSkill: false, partnerSkillColdStarted: true }), true);
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(ws, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('getWorkspaceGitPulseSync, createWorkspaceBundleFile(includeGitPulse), and createRepoBootstrapFile embed baseline radar safely', async () => {
+  const ws = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-git-pulse-ws-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-git-pulse-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    fs.writeFileSync(path.join(ws, 'package.json'), JSON.stringify({ name: 'pulse-app', version: '2.3.0' }), 'utf8');
+    fs.writeFileSync(path.join(ws, 'README.md'), '# Pulse App\n', 'utf8');
+    fs.writeFileSync(path.join(ws, 'AGENTS.md'), '# Agents\n', 'utf8');
+
+    execFileSync('git', ['init'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: ws, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'feat: initial pulse commit'], { cwd: ws, stdio: 'ignore' });
+
+    const pulse = getWorkspaceGitPulseSync(ws, { limit: 5 });
+    assert.equal(pulse.ok, true);
+    assert.equal(pulse.version, '2.3.0');
+    assert.ok(pulse.baselineLine.startsWith('v2.3.0 / '));
+    assert.ok(pulse.baselineLine.includes(pulse.headShort));
+    assert.ok(pulse.recentCommits.some((line) => line.includes('feat: initial pulse commit')));
+
+    const bundle = await createWorkspaceBundleFile(ws, {
+      filePaths: ['AGENTS.md'],
+      includeGitPulse: true,
+      now: 1700000001111,
+    });
+    assert.ok(bundle);
+    assert.equal(bundle.includedGitPulse, true);
+    const bundleContent = fs.readFileSync(bundle.filePath, 'utf8');
+    assert.ok(bundleContent.includes('勿将提交流水写入 Skill 正文'));
+    assert.ok(bundleContent.includes(pulse.baselineLine));
+    assert.ok(bundleContent.includes('feat: initial pulse commit'));
+
+    const boot = createRepoBootstrapFile(ws, { now: 1700000001222 });
+    assert.equal(boot.baselineLine, pulse.baselineLine);
+    const bootContent = fs.readFileSync(boot.filePath, 'utf8');
+    assert.ok(bootContent.includes('勿将提交流水写入 Skill 正文'));
+    assert.ok(bootContent.includes(pulse.baselineLine));
+    assert.equal(fs.existsSync(path.join(ws, '.antigravity')), false, 'must NOT pollute workspace');
   } finally {
     if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
     else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;

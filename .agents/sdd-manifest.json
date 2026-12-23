@@ -3,6 +3,7 @@
   "projectName": "HiGemini",
   "archetype": "plugin-or-cli",
   "stackSummary": "Node.js ESM + playwright-core CDP + MCP App (esbuild) + Shadow DOM HUD",
+  "partnerSkill": "hi-gemini-partner",
   "contextBundles": {
     "constitution": {
       "label": "🏛️ 核心宪章",

@@ -90,6 +90,36 @@
     <div class="ag-meta-row">
       <div class="ag-mode-hint" id="ag-mode-hint"></div>
       <div class="ag-tool-pills">
+        <div class="ag-skill-wrap" id="ag-skill-wrap">
+          <div class="ag-skill-pill-group" id="ag-skill-pill-group" data-bound="false" data-active="false">
+            <button type="button" class="ag-skill-main-btn" id="ag-skill-main-btn" aria-pressed="false" title="绑定或唤醒当前工作区的 Gemini Partner Skill">
+              <span class="ag-skill-label" id="ag-skill-label">🧠 绑定 Skill</span>
+            </button>
+            <button type="button" class="ag-skill-menu-btn" id="ag-skill-menu-btn" hidden="hidden" aria-expanded="false" aria-label="打开 Partner Skill 维护菜单" title="Skill 生命周期与维护">▾</button>
+          </div>
+          <div class="ag-skill-popover" id="ag-skill-popover" hidden="hidden" role="menu">
+            <div class="ag-skill-bind-form" id="ag-skill-bind-form">
+              <div class="ag-skill-pop-title" id="ag-skill-bind-title">🧠 绑定项目 Partner Skill</div>
+              <div class="ag-skill-pop-desc" id="ag-skill-bind-desc">用云端个人 Skill 承载长期架构与避坑经验，新会话首轮自动前置 @skill 唤醒。</div>
+              <input type="text" class="ag-skill-input" id="ag-skill-name-input" placeholder="例如：my-project-partner" maxlength="64" autocomplete="off" spellcheck="false" />
+              <div class="ag-skill-error" id="ag-skill-error" hidden="hidden"></div>
+              <div class="ag-skill-bind-actions">
+                <button type="button" class="ag-cancel-btn" id="ag-skill-save-btn">保存绑定</button>
+                <button type="button" class="ag-send-btn ag-skill-init-btn" id="ag-skill-init-btn">✨ 初始化项目 Skill</button>
+              </div>
+            </div>
+            <div class="ag-skill-menu" id="ag-skill-menu" hidden="hidden">
+              <div class="ag-popover-meta" id="ag-skill-pop-meta"></div>
+              <button type="button" class="ag-menu-item" id="ag-skill-act-distill" role="menuitem">💎 沉淀重点到 Skill</button>
+              <button type="button" class="ag-menu-item" id="ag-skill-act-calibrate" role="menuitem">🧭 架构校准 Skill</button>
+              <button type="button" class="ag-menu-item" id="ag-skill-act-handoff" role="menuitem">💊 生成交接胶囊</button>
+              <button type="button" class="ag-menu-item" id="ag-skill-act-reinit" role="menuitem">🚀 初始化/重建项目 Skill</button>
+              <div class="ag-popover-sep"></div>
+              <button type="button" class="ag-menu-item" id="ag-skill-act-rename" role="menuitem">✏️ 修改 Skill 名称</button>
+              <button type="button" class="ag-menu-item ag-skill-danger-item" id="ag-skill-act-unbind" role="menuitem">🔌 解绑 Skill</button>
+            </div>
+          </div>
+        </div>
         <button type="button" class="ag-tool-pill" id="ag-tool-canvas" data-active="false" aria-pressed="false" title="发送前自动点亮 Gemini Canvas（实时文档/原型面板）">🎨 Canvas</button>
         <button type="button" class="ag-tool-pill" id="ag-tool-research" data-active="false" aria-pressed="false" title="发送前自动点亮 Gemini Deep Research（深度全网调研）">🌐 Deep Research</button>
       </div>

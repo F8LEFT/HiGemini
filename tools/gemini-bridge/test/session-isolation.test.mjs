@@ -6,14 +6,21 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import http from 'node:http';
 import {
+  clearGlobalSessionBinding,
   findBindingByChatId,
   findGlobalBindingByChatId,
   getGlobalSessionBinding,
   getSessionBinding,
+  getWorkspacePrefs,
   listRecentGlobalSessions,
   migrateWorkspaceBindingsToGlobal,
+  readGlobalSessions,
+  resolveEffectivePartnerSkill,
   setGlobalSessionBinding,
+  setGlobalSessionColdStartDismissed,
   setSessionBinding,
+  setWorkspacePartnerSkill,
+  upsertGlobalSession,
   writeJsonAtomic,
 } from '../src/session-store.mjs';
 import {
@@ -220,6 +227,76 @@ test('migrateWorkspaceBindingsToGlobal preserves lastSentPreset and unions sentB
     assert.ok(noChat);
     assert.equal(noChat.lastSentPreset, 'ui_review');
     assert.deepEqual(noChat.sentBundleKeys, ['specTemplates']);
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('workspacePrefs partnerSkill precedence survives upsertGlobalSession and coldStartDismissed resets cleanly', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-iso-skill-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const globalDir = path.join(tmpRoot, 'global');
+  const ws = path.join(tmpRoot, 'CleanRepo');
+  process.env.HI_GEMINI_GLOBAL_DIR = globalDir;
+
+  try {
+    // 1. SDD default used when no local override exists
+    const sddManifest = { partnerSkill: 'sdd-partner' };
+    assert.deepEqual(resolveEffectivePartnerSkill(ws, sddManifest), {
+      partnerSkill: 'sdd-partner',
+      source: 'sdd',
+      hasLocalOverride: false,
+    });
+
+    // 2. Local override wins and never creates workspace .antigravity/
+    setWorkspacePartnerSkill(ws, '@local-partner');
+    assert.equal(fs.existsSync(path.join(ws, '.antigravity')), false);
+    assert.equal(getWorkspacePrefs(ws)?.partnerSkill, 'local-partner');
+    assert.deepEqual(resolveEffectivePartnerSkill(ws, sddManifest), {
+      partnerSkill: 'local-partner',
+      source: 'local',
+      hasLocalOverride: true,
+    });
+
+    // 3. upsertGlobalSession (called by Hooks) must preserve workspacePrefs & coldStartDismissed
+    upsertGlobalSession({ conversationId: 'conv-hook-1', workspaceRoot: ws, hookEventName: 'SessionStart' });
+    setGlobalSessionColdStartDismissed('conv-hook-1', true, ws);
+    upsertGlobalSession({ conversationId: 'conv-hook-1', workspaceRoot: ws, hookEventName: 'PreInvocation' });
+    assert.equal(getWorkspacePrefs(ws)?.partnerSkill, 'local-partner');
+    assert.equal(readGlobalSessions().sessions['conv-hook-1']?.coldStartDismissed, true);
+
+    // 4. Explicit empty string unbinds locally overriding SDD manifest; null clears override
+    setWorkspacePartnerSkill(ws, '');
+    assert.deepEqual(resolveEffectivePartnerSkill(ws, sddManifest), {
+      partnerSkill: null,
+      source: null,
+      hasLocalOverride: true,
+    });
+    setWorkspacePartnerSkill(ws, null);
+    assert.deepEqual(resolveEffectivePartnerSkill(ws, sddManifest), {
+      partnerSkill: 'sdd-partner',
+      source: 'sdd',
+      hasLocalOverride: false,
+    });
+
+    // 5. Bound coldStartDismissed persists for same chatId, resets on chatId change and clearGlobalSessionBinding
+    setGlobalSessionBinding('conv-hook-1', 'https://gemini.google.com/app/chatA1', {
+      workspaceRoot: ws,
+      coldStartDismissed: true,
+    });
+    assert.equal(getGlobalSessionBinding('conv-hook-1')?.coldStartDismissed, true);
+
+    setGlobalSessionBinding('conv-hook-1', 'https://gemini.google.com/app/chatB2', {
+      workspaceRoot: ws,
+    });
+    assert.equal(getGlobalSessionBinding('conv-hook-1')?.coldStartDismissed, false);
+
+    setGlobalSessionColdStartDismissed('conv-hook-1', true, ws);
+    assert.equal(getGlobalSessionBinding('conv-hook-1')?.coldStartDismissed, true);
+    clearGlobalSessionBinding('conv-hook-1', ws);
+    assert.equal(readGlobalSessions().sessions['conv-hook-1']?.coldStartDismissed, false);
   } finally {
     if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
     else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;

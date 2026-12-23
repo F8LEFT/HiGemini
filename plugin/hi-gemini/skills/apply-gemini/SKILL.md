@@ -32,6 +32,7 @@ Inspect `SDD-Snapshot` (and `.agents/sdd-manifest.json` if needed), then enter *
 1. Keep `AGENTS.md` strictly **≤ 30 lines**.
 2. Create the pruned scaffold set listed in the spec (`AGENTS.md`, `docs/*`, `specs/README.md`, `specs/_templates/*`, `.agents/skills/*`, static purity guardrail test, and `.agents/sdd-manifest.json`).
 3. Validate `.agents/sdd-manifest.json`, the guardrail test, and `executionWorkflow.verifyCommands`, then report created files and `AGENTS.md` line count.
+4. If `.agents/sdd-manifest.json` defines `partnerSkill`, add a one-line closing note reminding the user they can return to the same Gemini tab and trigger HUD `🧠 @<partnerSkill> ▾ → 初始化/重建项目 Skill` for the Pass 2 cloud Partner Skill creation.
 
 ### Route 2: SDD Workspace L1–L4 Tiered Execution
 **Trigger**: Route 1 does not apply, **and** `SDD-Snapshot` shows `initialized=true` (or `.agents/sdd-manifest.json` exists).

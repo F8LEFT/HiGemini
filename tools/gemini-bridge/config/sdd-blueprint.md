@@ -71,7 +71,7 @@
 ### Pass 2：双态定稿输出（用户确认或修正 Pass 1 提案后执行）
 收到用户拍板回复后，输出可直接回传本地代码代理一键落盘的完整规范包，须包含：
 1. **`AGENTS.md` 完整定稿全文**（严格核对行数 ≤ 30 行，命令真实可运行）。
-2. **`.agents/sdd-manifest.json` 完整定稿 JSON**（严格符合下方 Schema v1.0，供 `Hi Gemini` 实时挂载文件胶囊、风险路径、门禁关键词与原型规格）。
+2. **`.agents/sdd-manifest.json` 完整定稿 JSON**（严格符合下方 Schema v1.0，供 `Hi Gemini` 实时挂载文件胶囊、风险路径、门禁关键词、原型规格与可选的 `"partnerSkill": "<repo-slug>-partner"`）。
 3. **各裁剪后权威文档、模板、Skills 与静态纯度守卫测试的完整内容或精确生成约束**（条款需写实具体路径、模块名、Token 色值与命令，不留 `<TODO>` 空泛占位符）。
 4. **末尾附标准【开发落地清单】**：按文件列出写入路径、权限校验与首次门禁自检步骤。
 
@@ -87,6 +87,7 @@
   "projectName": "<项目名称>",
   "archetype": "fullstack-app | backend-or-data | plugin-or-cli | library-sdk",
   "stackSummary": "<一句话技术栈摘要，供协同插件上下文提示>",
+  "partnerSkill": "<repo-slug>-partner",
   "contextBundles": {
     "constitution": {
       "label": "🏛️ 核心宪章",
