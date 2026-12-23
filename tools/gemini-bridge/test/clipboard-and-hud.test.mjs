@@ -743,4 +743,6 @@ test('hud.html and hud.js expose Partner Skill cold-start controls and pass life
   assert.ok(handoffBranch, 'handoff branch missing in prefillSkillLifecyclePrompt');
   assert.ok(handoffBranch[1].includes('state.usePartnerSkill = false'), 'handoff must NOT auto-prefix @<skillName> in a long dying session');
   assert.ok(handoffBranch[1].includes('\\`@${skillName}\\`'), 'handoff must keep literal @${skillName} in starter-line clause');
+
+  assert.ok(js.includes("function refIconForPath(relPath)") && js.includes("startsWith('brain://') ? '🧠'"), 'hud.js must visually distinguish brain:// artifact chips');
 });

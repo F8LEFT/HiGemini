@@ -40,6 +40,7 @@
 3. **严格 1:1 会话绑定隔离与 Fail-Closed 路径沙箱**
    - 严格维护「Antigravity `conversationId` ↔ Gemini Chat URL」1:1 映射，多项目并行切换互不串台；换绑会话时同步重置 `lastSentPreset` 与 `sentBundleKeys`。
    - `@项目` 打包与 `sdd-manifest-schema` 加载器必须拒绝 `..` 路径穿越、工作区外绝对路径以及 `.env*`、私钥、凭证等敏感文件。
+   - **单会话 Artifact 窄白名单例外**：日志引用提取与直传附件通道仅额外放行**当前活跃会话自身**的 `~/.gemini/antigravity/brain/<currentConversationId>/`（规范化标识为 `brain://<rel>`，严禁放开整个 `brain/` 或跨会话访问，裸相对路径仅解析至工作区；`realpathSync` 防符号链接逃逸），并强制实施三层过滤：① **目录/文件黑名单**（拦截 `.system_generated/`、`browser_sandbox/`、任意 `.*` 隐藏段、`..` 穿越与 `.env*`/凭证名）；② **伴生快照剔除**（剔除 `*.metadata.json`、`*.resolved`、`*.resolved.*`、`*.tmp`、`*.lock`）；③ **扩展名白名单**（仅放行 `.md`、`.txt`、`.json`（非 metadata）、`.csv`、`.png`、`.jpg`、`.jpeg`、`.webp`、`.svg`、`.pdf`，单文件 `<= 20MB`）。
 
 ---
 

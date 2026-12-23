@@ -3328,3 +3328,51 @@ test('sendToGemini cold-starts with @partnerSkill, persists sentBundleKeys, and 
     fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
 });
+
+test('resolveSafeWorkspaceAttachments allows valid single-session brain:// artifacts and blocks restricted ones', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-brain-attach-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const brainDir = path.join(tmpRoot, 'home', '.gemini', 'antigravity', 'brain', 'conv-attach-1');
+  const sysLogsDir = path.join(brainDir, '.system_generated', 'logs');
+
+  try {
+    fs.mkdirSync(tmpWs, { recursive: true });
+    fs.mkdirSync(sysLogsDir, { recursive: true });
+    fs.writeFileSync(path.join(brainDir, 'walkthrough.md'), '# Walkthrough\n', 'utf8');
+    fs.writeFileSync(path.join(brainDir, 'shot.png'), Buffer.from([137, 80, 78, 71]));
+    fs.writeFileSync(path.join(brainDir, 'walkthrough.md.resolved.0'), 'old', 'utf8');
+    fs.writeFileSync(path.join(brainDir, 'script.sh'), '#!/bin/sh\n', 'utf8');
+    fs.writeFileSync(path.join(sysLogsDir, 'transcript.jsonl'), '{}', 'utf8');
+
+    const resolved = resolveSafeWorkspaceAttachments(
+      tmpWs,
+      ['brain://walkthrough.md', 'brain://shot.png'],
+      { brainRoot: brainDir }
+    );
+    assert.equal(resolved.length, 2);
+    assert.equal(resolved[0].relPath, 'brain://walkthrough.md');
+    assert.equal(resolved[0].isImage, false);
+    assert.equal(resolved[1].relPath, 'brain://shot.png');
+    assert.equal(resolved[1].isImage, true);
+    assert.equal(resolved[1].isMedia, true);
+
+    assert.throws(
+      () => resolveSafeWorkspaceAttachments(tmpWs, ['brain://walkthrough.md'], { brainRoot: '' }),
+      /不允许附带工作区外或受限文件/
+    );
+    assert.throws(
+      () => resolveSafeWorkspaceAttachments(tmpWs, ['brain://walkthrough.md.resolved.0'], { brainRoot: brainDir }),
+      /不允许附带工作区外或受限文件/
+    );
+    assert.throws(
+      () => resolveSafeWorkspaceAttachments(tmpWs, ['brain://.system_generated/logs/transcript.jsonl'], { brainRoot: brainDir }),
+      /不允许附带工作区外或受限文件/
+    );
+    assert.throws(
+      () => resolveSafeWorkspaceAttachments(tmpWs, ['brain://script.sh'], { brainRoot: brainDir }),
+      /不允许附带工作区外或受限文件/
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

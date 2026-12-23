@@ -743,6 +743,7 @@ export async function startBridge(options = {}) {
         ...parserOpts,
         maxCandidates,
         workspaceRoot: targetWsRoot,
+        conversationId: resolved.conversationId || '',
         excludedRelPaths,
         sddInitialized: Boolean(loadedSdd.initialized),
       });

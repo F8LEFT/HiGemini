@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { neutralizeHandoffPrompt, sanitizeContextForWeb } from './context-sanitizer.mjs';
@@ -586,6 +587,167 @@ const REF_REPORT_JSON_HINT_RE = /(?:report|stats|summary|result|metrics|benchmar
 const REF_ROOT_README_RE = /^README(?:\.[^/]+)?\.md$/i;
 const REF_AGENT_META_DIRS = new Set(['.agents', '.claude', '.cursor']);
 const SDD_SPEC_ARCHIVE_RE = /^specs\/(?:_templates\/|\d{3}-[^/]+\/(?:spec|plan|tasks)\.md$)/i;
+const BRAIN_URI_PREFIX = 'brain://';
+const BRAIN_SESSION_ID_RE = /^[a-zA-Z0-9_-]+$/;
+const BRAIN_DENIED_SEGMENTS = new Set(['.system_generated', 'browser_sandbox']);
+const BRAIN_SIDECAR_RES = [
+  /\.metadata\.json$/i,
+  /\.resolved$/i,
+  /\.resolved\.[^/]+$/i,
+  /\.tmp$/i,
+  /\.lock$/i,
+];
+const BRAIN_ALLOWED_EXTS = new Set([
+  '.md',
+  '.txt',
+  '.json',
+  '.csv',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.svg',
+  '.pdf',
+]);
+
+/**
+ * Resolves the single-session Antigravity artifact root (`~/.gemini/antigravity/brain/<cid>`)
+ * strictly from the active conversation's `transcriptPath` or `conversationId`.
+ * Fails closed (`''`) if no safe existing session directory can be verified.
+ */
+export function resolveSessionBrainRoot({ transcriptPath = '', conversationId = '', homeDir = os.homedir() } = {}) {
+  const isSafeDir = (dir) => {
+    try {
+      return Boolean(dir && fs.existsSync(dir) && fs.statSync(dir).isDirectory());
+    } catch {
+      return false;
+    }
+  };
+
+  if (typeof transcriptPath === 'string' && transcriptPath.trim()) {
+    const absTranscript = path.resolve(transcriptPath.trim());
+    const logsDir = path.dirname(absTranscript);
+    const sysDir = path.dirname(logsDir);
+    if (
+      path.basename(logsDir) === 'logs'
+      && path.basename(sysDir) === '.system_generated'
+    ) {
+      const candidate = path.dirname(sysDir);
+      if (BRAIN_SESSION_ID_RE.test(path.basename(candidate)) && isSafeDir(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  const cid = typeof conversationId === 'string' ? conversationId.trim() : '';
+  if (cid && BRAIN_SESSION_ID_RE.test(cid) && typeof homeDir === 'string' && homeDir.trim()) {
+    const candidate = path.join(path.resolve(homeDir.trim()), '.gemini', 'antigravity', 'brain', cid);
+    if (isSafeDir(candidate)) return candidate;
+  }
+
+  return '';
+}
+
+function isLexicallyInsideDir(rootPath, targetPath) {
+  const rel = path.relative(rootPath, targetPath);
+  return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function validateBrainArtifactCandidate(brainRoot, rawPath, { maxBytes = DEFAULT_REF_MAX_BYTES, isBrainUri = false } = {}) {
+  if (!brainRoot || typeof brainRoot !== 'string') {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+  const rawBrainRoot = path.resolve(brainRoot);
+  let realBrainRoot;
+  try {
+    realBrainRoot = fs.realpathSync(rawBrainRoot);
+  } catch {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+
+  let resolved;
+  if (isBrainUri) {
+    const subRaw = String(rawPath || '').trim().replace(/\\/g, '/');
+    if (!subRaw || subRaw.includes('\0') || subRaw.startsWith('/')) {
+      return { ok: false, reason: 'outside_workspace' };
+    }
+    const subSegs = subRaw.split('/');
+    if (subSegs.some((seg) => !seg || seg === '..' || seg === '.')) {
+      return { ok: false, reason: 'outside_workspace' };
+    }
+    if (subSegs.some((seg) => seg.startsWith('.') || BRAIN_DENIED_SEGMENTS.has(seg.toLowerCase()))) {
+      return { ok: false, reason: 'ignored_path' };
+    }
+    resolved = path.resolve(realBrainRoot, subRaw);
+  } else {
+    resolved = path.resolve(rawPath);
+  }
+
+  if (!isLexicallyInsideDir(realBrainRoot, resolved) && !isLexicallyInsideDir(rawBrainRoot, resolved)) {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+
+  let realTarget;
+  try {
+    realTarget = fs.realpathSync(resolved);
+  } catch {
+    return { ok: false, reason: 'not_found' };
+  }
+
+  const realRel = path.relative(realBrainRoot, realTarget);
+  if (!realRel || realRel === '.' || realRel.startsWith('..') || path.isAbsolute(realRel)) {
+    return { ok: false, reason: 'outside_workspace' };
+  }
+
+  const relSubPath = realRel.split(path.sep).join('/');
+  const segments = relSubPath.split('/');
+  // Layer 1: deny internal subdirs, hidden segments, and sensitive/credential files
+  if (segments.some((seg) => seg.startsWith('.') || BRAIN_DENIED_SEGMENTS.has(seg.toLowerCase()))) {
+    return { ok: false, reason: 'ignored_path' };
+  }
+
+  const baseName = path.basename(relSubPath);
+  const ext = path.extname(baseName).toLowerCase();
+  if (REF_SENSITIVE_EXTS.has(ext) || REF_SENSITIVE_BASENAME_RES.some((re) => re.test(baseName))) {
+    return { ok: false, reason: 'sensitive_file' };
+  }
+
+  // Layer 2: exclude Artifact sidecar snapshots and temp/lock files
+  if (BRAIN_SIDECAR_RES.some((re) => re.test(baseName))) {
+    return { ok: false, reason: 'brain_sidecar' };
+  }
+
+  // Layer 3: allow only explicit artifact report/image/document extensions
+  if (!BRAIN_ALLOWED_EXTS.has(ext)) {
+    return { ok: false, reason: 'disallowed_brain_ext' };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(realTarget);
+  } catch {
+    return { ok: false, reason: 'not_found' };
+  }
+  if (!stat.isFile()) {
+    return { ok: false, reason: 'not_a_file' };
+  }
+  if (Number.isFinite(maxBytes) && maxBytes > 0 && stat.size > maxBytes) {
+    return { ok: false, reason: 'too_large' };
+  }
+
+  const { category, isTest, isConfig } = classifyRefMetadata(relSubPath, ext);
+  return {
+    ok: true,
+    relPath: `${BRAIN_URI_PREFIX}${relSubPath}`,
+    realPath: realTarget,
+    ext,
+    sizeBytes: stat.size,
+    category,
+    isTest,
+    isConfig,
+    source: 'brain',
+  };
+}
 
 function classifyRefMetadata(relPath, ext) {
   const normalizedRel = String(relPath || '').split(path.sep).join('/');
@@ -656,10 +818,15 @@ function cleanRefCandidate(rawCandidate) {
 
 /**
  * Fail-Closed path sandbox validator for workspace file references and direct attachments.
- * Only allows real, regular files strictly inside `fs.realpathSync(workspaceRoot)` that
- * are not ignored, sensitive/credential, self-artifact, or above `maxBytes`.
+ * Allows real, regular files strictly inside `fs.realpathSync(workspaceRoot)`, plus an
+ * optional narrow single-session Antigravity artifact root (`brainRoot`) via `brain://<rel>`
+ * or explicit absolute / `file://` / `~/` paths under strict 3-layer filtering.
  */
-export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxBytes = DEFAULT_REF_MAX_BYTES } = {}) {
+export function validateWorkspaceFileSandbox(
+  workspaceRoot,
+  rawCandidate,
+  { maxBytes = DEFAULT_REF_MAX_BYTES, brainRoot = '', homeDir = os.homedir() } = {}
+) {
   if (!workspaceRoot || typeof workspaceRoot !== 'string') {
     return { ok: false, reason: 'invalid_workspace' };
   }
@@ -673,6 +840,14 @@ export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxB
 
   let cleaned = cleanRefCandidate(rawCandidate);
   if (!cleaned) return { ok: false, reason: 'empty' };
+
+  if (cleaned.toLowerCase().startsWith(BRAIN_URI_PREFIX)) {
+    if (!brainRoot) return { ok: false, reason: 'outside_workspace' };
+    return validateBrainArtifactCandidate(brainRoot, cleaned.slice(BRAIN_URI_PREFIX.length), {
+      maxBytes,
+      isBrainUri: true,
+    });
+  }
 
   if (/^file:\/\//i.test(cleaned)) {
     try {
@@ -690,15 +865,19 @@ export function validateWorkspaceFileSandbox(workspaceRoot, rawCandidate, { maxB
     return { ok: false, reason: 'empty' };
   }
 
-  const resolved = path.isAbsolute(cleaned)
-    ? path.resolve(cleaned)
+  const isHomePrefixed = cleaned.startsWith('~/') && typeof homeDir === 'string' && homeDir.trim().length > 0;
+  const candidateForAbsCheck = isHomePrefixed
+    ? path.join(path.resolve(homeDir.trim()), cleaned.slice(2))
+    : cleaned;
+  const isAbsoluteCandidate = path.isAbsolute(candidateForAbsCheck);
+  const resolved = isAbsoluteCandidate
+    ? path.resolve(candidateForAbsCheck)
     : path.resolve(realRoot, cleaned);
 
-  const isLexicallyInside = (rootPath, targetPath) => {
-    const rel = path.relative(rootPath, targetPath);
-    return Boolean(rel && rel !== '.' && !rel.startsWith('..') && !path.isAbsolute(rel));
-  };
-  if (!isLexicallyInside(realRoot, resolved) && !isLexicallyInside(rawRoot, resolved)) {
+  if (!isLexicallyInsideDir(realRoot, resolved) && !isLexicallyInsideDir(rawRoot, resolved)) {
+    if (isAbsoluteCandidate && brainRoot) {
+      return validateBrainArtifactCandidate(brainRoot, resolved, { maxBytes, isBrainUri: false });
+    }
     return { ok: false, reason: 'outside_workspace' };
   }
 
@@ -791,6 +970,8 @@ export function extractTurnFileReferences(
     excludedRelPaths = null,
     sddInitialized = false,
     baseOffset = 0,
+    brainRoot = '',
+    homeDir = os.homedir(),
   } = {}
 ) {
   if (!rawText || typeof rawText !== 'string' || !workspaceRoot) return [];
@@ -804,11 +985,11 @@ export function extractTurnFileReferences(
     hits.push({ value, index, clickable: Boolean(clickable), isUserAt: Boolean(isUserAt) });
   };
 
-  // Source 1: clickable Markdown links, bare file:// URIs, and @rel/path.ext references
+  // Source 1: clickable Markdown links, bare file:// / brain:// URIs, and @rel/path.ext references
   for (const m of strippedText.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
     pushHit(m[1], m.index ?? 0, { clickable: true, isUserAt: false });
   }
-  for (const m of strippedText.matchAll(/file:\/\/\/[^\s)\]`"'<>]+/gi)) {
+  for (const m of strippedText.matchAll(/(?:file:\/\/\/|brain:\/\/)[^\s)\]`"'<>]+/gi)) {
     pushHit(m[0], m.index ?? 0, { clickable: true, isUserAt: false });
   }
   for (const m of strippedText.matchAll(/(?:^|[\s(（:：,，、])@([A-Za-z0-9._/-]+\.[A-Za-z0-9]{1,12})(?=$|[\s)）.,;:!?，。；：])/gm)) {
@@ -819,14 +1000,14 @@ export function extractTurnFileReferences(
   for (const m of strippedText.matchAll(/`([^`\r\n]{2,260})`/g)) {
     const token = m[1].trim();
     if (!token || /\s/.test(token)) continue;
-    if (/^file:\/\//i.test(token) || /\.[A-Za-z0-9]{1,12}(?:[#:]|$)/.test(token)) {
+    if (/^(?:file|brain):\/\//i.test(token) || /\.[A-Za-z0-9]{1,12}(?:[#:]|$)/.test(token)) {
       pushHit(token, m.index ?? 0, { clickable: false, isUserAt: false });
     }
   }
 
   const byRelPath = new Map();
   for (const hit of hits) {
-    const checked = validateWorkspaceFileSandbox(workspaceRoot, hit.value, { maxBytes });
+    const checked = validateWorkspaceFileSandbox(workspaceRoot, hit.value, { maxBytes, brainRoot, homeDir });
     if (!checked.ok) continue;
     if (excludedSet.has(checked.relPath) || REF_ROOT_README_RE.test(checked.relPath)) continue;
     if (checked.relPath.split('/').some((seg) => REF_AGENT_META_DIRS.has(seg))) continue;
@@ -1202,12 +1383,16 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
       const rawAssistant = turn.rawAssistant || '';
       const excludedRelPaths = options.excludedRelPaths || null;
       const sddInitialized = Boolean(options.sddInitialized);
+      const brainRoot = options.brainRoot !== undefined
+        ? options.brainRoot
+        : resolveSessionBrainRoot({ transcriptPath, conversationId: options.conversationId || '' });
       const userRefs = extractTurnFileReferences(rawUser, {
         workspaceRoot,
         speaker: 'user',
         excludedRelPaths,
         sddInitialized,
         baseOffset: 0,
+        brainRoot,
       });
       const assistantRefs = extractTurnFileReferences(rawAssistant, {
         workspaceRoot,
@@ -1215,6 +1400,7 @@ export function listRecentTurnCandidates(transcriptPath, options = {}) {
         excludedRelPaths,
         sddInitialized,
         baseOffset: rawUser.length + 1,
+        brainRoot,
       });
       referencedFiles = rankReferencedFilesAcrossTurns([
         { turnNumber: idx + 1, referencedFiles: [...userRefs, ...assistantRefs] },

@@ -13,6 +13,7 @@ import {
   parseTranscriptRecord,
   rankReferencedFilesAcrossTurns,
   readRecentTurns,
+  resolveSessionBrainRoot,
   resolveTranscriptBudget,
   sanitizeMessageText,
   truncateHeadTail,
@@ -727,5 +728,172 @@ test('extractTurnFileReferences skips .agents/.claude/.cursor and SDD spec archi
     assert.equal(validateWorkspaceFileSandbox(tmpWs, '.agents/skills/sdd-feature/SKILL.md').ok, true);
   } finally {
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('single-session brain artifact whitelist enforces 3-layer filtering and blocks cross-session/traversal/symlink escapes', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-brain-sandbox-'));
+  const tmpWs = path.join(tmpRoot, 'ws');
+  const fakeHome = path.join(tmpRoot, 'home');
+  const cid = 'conv-active-123';
+  const otherCid = 'conv-other-999';
+  const brainDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', cid);
+  const otherBrainDir = path.join(fakeHome, '.gemini', 'antigravity', 'brain', otherCid);
+  const logsDir = path.join(brainDir, '.system_generated', 'logs');
+  const transcriptPath = path.join(logsDir, 'transcript.jsonl');
+
+  try {
+    fs.mkdirSync(tmpWs, { recursive: true });
+    fs.mkdirSync(logsDir, { recursive: true });
+    fs.mkdirSync(path.join(brainDir, 'browser_sandbox'), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, '.hidden_dir'), { recursive: true });
+    fs.mkdirSync(path.join(brainDir, 'reports'), { recursive: true });
+    fs.mkdirSync(otherBrainDir, { recursive: true });
+
+    fs.writeFileSync(transcriptPath, `${JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>hi</USER_REQUEST>' })}\n`, 'utf8');
+    fs.writeFileSync(path.join(otherBrainDir, 'walkthrough.md'), '# Other\n', 'utf8');
+
+    // Allowed artifact types (all 10 extensions)
+    const allowedFiles = [
+      'walkthrough.md',
+      'notes.txt',
+      'reports/summary.json',
+      'reports/metrics.csv',
+      'shot.png',
+      'photo.jpg',
+      'alt.jpeg',
+      'ui.webp',
+      'diagram.svg',
+      'audit.pdf',
+    ];
+    for (const rel of allowedFiles) {
+      fs.writeFileSync(path.join(brainDir, rel), 'ok', 'utf8');
+    }
+
+    // Layer 1: denied subdirs / hidden / sensitive
+    fs.writeFileSync(path.join(brainDir, 'browser_sandbox', 'shot.png'), 'nope', 'utf8');
+    fs.writeFileSync(path.join(brainDir, '.hidden.md'), 'nope', 'utf8');
+    fs.writeFileSync(path.join(brainDir, '.hidden_dir', 'a.md'), 'nope', 'utf8');
+    fs.writeFileSync(path.join(brainDir, '.env'), 'SECRET=1', 'utf8');
+    fs.writeFileSync(path.join(brainDir, 'credentials.json'), '{}', 'utf8');
+
+    // Symlink escaping brainDir into otherBrainDir
+    const escapeLink = path.join(brainDir, 'escape.md');
+    fs.symlinkSync(path.join(otherBrainDir, 'walkthrough.md'), escapeLink);
+
+    // Layer 2: excluded sidecar snapshots
+    for (const badSidecar of [
+      'walkthrough.md.metadata.json',
+      'walkthrough.md.resolved',
+      'walkthrough.md.resolved.0',
+      'report.tmp',
+      'state.lock',
+    ]) {
+      fs.writeFileSync(path.join(brainDir, badSidecar), 'sidecar', 'utf8');
+    }
+
+    // Layer 3: disallowed extensions
+    for (const badExt of ['run.sh', 'script.js', 'trace.jsonl', 'archive.zip', 'page.html']) {
+      fs.writeFileSync(path.join(brainDir, badExt), 'disallowed', 'utf8');
+    }
+
+    // 1. resolveSessionBrainRoot resolves strictly from transcriptPath or conversationId
+    assert.equal(resolveSessionBrainRoot({ transcriptPath, homeDir: fakeHome }), brainDir);
+    assert.equal(resolveSessionBrainRoot({ conversationId: cid, homeDir: fakeHome }), brainDir);
+    assert.equal(resolveSessionBrainRoot({ conversationId: '../evil', homeDir: fakeHome }), '');
+    assert.equal(resolveSessionBrainRoot({ transcriptPath: path.join(tmpWs, 't.jsonl'), homeDir: fakeHome }), '');
+
+    // 2. All 10 allowed extensions pass via brain://, absolute, file://, and ~/
+    const opts = { brainRoot: brainDir, homeDir: fakeHome };
+    for (const rel of allowedFiles) {
+      const viaBrain = validateWorkspaceFileSandbox(tmpWs, `brain://${rel}`, opts);
+      assert.equal(viaBrain.ok, true, `Expected brain://${rel} allowed`);
+      assert.equal(viaBrain.relPath, `brain://${rel}`);
+      assert.equal(viaBrain.source, 'brain');
+    }
+    const viaAbs = validateWorkspaceFileSandbox(tmpWs, path.join(brainDir, 'walkthrough.md'), opts);
+    assert.equal(viaAbs.ok, true);
+    assert.equal(viaAbs.relPath, 'brain://walkthrough.md');
+
+    const viaFileUri = validateWorkspaceFileSandbox(tmpWs, `file://${path.join(brainDir, 'walkthrough.md')}`, opts);
+    assert.equal(viaFileUri.ok, true);
+    assert.equal(viaFileUri.relPath, 'brain://walkthrough.md');
+
+    const viaTilde = validateWorkspaceFileSandbox(tmpWs, `~/.gemini/antigravity/brain/${cid}/walkthrough.md`, opts);
+    assert.equal(viaTilde.ok, true);
+    assert.equal(viaTilde.relPath, 'brain://walkthrough.md');
+
+    // 3. Bare relative path MUST NOT fall through to brainRoot
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'walkthrough.md', opts).ok, false);
+
+    // 4. Cross-session path & no-brainRoot fail closed
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, path.join(otherBrainDir, 'walkthrough.md'), opts).reason, 'outside_workspace');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://walkthrough.md').reason, 'outside_workspace');
+
+    // 5. Layer 1 denials
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://.system_generated/logs/transcript.jsonl', opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, transcriptPath, opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://browser_sandbox/shot.png', opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://.hidden.md', opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://.hidden_dir/a.md', opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://.env', opts).reason, 'ignored_path');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://../conv-other-999/walkthrough.md', opts).reason, 'outside_workspace');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://credentials.json', opts).reason, 'sensitive_file');
+    assert.equal(validateWorkspaceFileSandbox(tmpWs, 'brain://escape.md', opts).reason, 'outside_workspace');
+
+    // 6. Layer 2 denials
+    for (const sidecar of [
+      'walkthrough.md.metadata.json',
+      'walkthrough.md.resolved',
+      'walkthrough.md.resolved.0',
+      'report.tmp',
+      'state.lock',
+    ]) {
+      assert.equal(validateWorkspaceFileSandbox(tmpWs, `brain://${sidecar}`, opts).reason, 'brain_sidecar', sidecar);
+    }
+
+    // 7. Layer 3 denials + maxBytes cap
+    for (const badExt of ['run.sh', 'script.js', 'trace.jsonl', 'archive.zip', 'page.html']) {
+      assert.equal(validateWorkspaceFileSandbox(tmpWs, `brain://${badExt}`, opts).reason, 'disallowed_brain_ext', badExt);
+    }
+    assert.equal(
+      validateWorkspaceFileSandbox(tmpWs, 'brain://walkthrough.md', { ...opts, maxBytes: 1 }).reason,
+      'too_large'
+    );
+
+    // 8. extractTurnFileReferences & listRecentTurnCandidates auto-derive brainRoot from transcriptPath
+    const turnText = [
+      `报告已生成：[walkthrough.md](file://${path.join(brainDir, 'walkthrough.md')})`,
+      `附带快照 [snap](file://${path.join(brainDir, 'walkthrough.md.resolved.0')})`,
+      `元数据 [meta](brain://walkthrough.md.metadata.json)`,
+      `日志 [log](file://${transcriptPath})`,
+      `跨会话 [other](file://${path.join(otherBrainDir, 'walkthrough.md')})`,
+      `结构数据 \`brain://reports/summary.json\``,
+    ].join('\n');
+    const extracted = extractTurnFileReferences(turnText, {
+      workspaceRoot: tmpWs,
+      brainRoot: brainDir,
+      homeDir: fakeHome,
+    });
+    assert.deepEqual(
+      extracted.map((r) => r.relPath).sort(),
+      ['brain://reports/summary.json', 'brain://walkthrough.md']
+    );
+
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>出个报告</USER_REQUEST>' }),
+        JSON.stringify({ source: 'MODEL', type: 'PLANNER_RESPONSE', content: turnText }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const candidates = listRecentTurnCandidates(transcriptPath, { workspaceRoot: tmpWs, maxCandidates: 5 });
+    assert.deepEqual(
+      candidates[0].referencedFiles.map((r) => r.relPath).sort(),
+      ['brain://reports/summary.json', 'brain://walkthrough.md']
+    );
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });

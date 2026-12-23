@@ -1180,6 +1180,10 @@
     return '🧾';
   }
 
+  function refIconForPath(relPath) {
+    return String(relPath || '').startsWith('brain://') ? '🧠' : fileIconForName(relPath, false);
+  }
+
   function baseNameOfPath(relPath) {
     const s = String(relPath || '');
     const idx = s.lastIndexOf('/');
@@ -1324,7 +1328,7 @@
     const markSpan = document.createElement('span');
     markSpan.textContent = selected ? '✓' : '+';
     const iconSpan = document.createElement('span');
-    iconSpan.textContent = fileIconForName(item.relPath, false);
+    iconSpan.textContent = refIconForPath(item.relPath);
     const nameSpan = document.createElement('span');
     nameSpan.className = 'ag-ref-chip-name';
     nameSpan.textContent = baseNameOfPath(item.relPath);
@@ -1435,7 +1439,7 @@
 
       const iconSpan = document.createElement('span');
       iconSpan.className = 'ag-ws-ref-icon';
-      iconSpan.textContent = fileIconForName(item.relPath, false);
+      iconSpan.textContent = refIconForPath(item.relPath);
 
       const pSpan = document.createElement('span');
       pSpan.className = 'ag-ws-file-path';
@@ -1805,7 +1809,7 @@
       const chip = document.createElement('div');
       chip.className = 'ag-file-chip ref-file';
       const icon = document.createElement('span');
-      icon.textContent = fileIconForName(refItem.relPath, false);
+      icon.textContent = refIconForPath(refItem.relPath);
       const nameSpan = document.createElement('span');
       nameSpan.className = 'ag-file-chip-name';
       nameSpan.textContent = baseNameOfPath(refItem.relPath);

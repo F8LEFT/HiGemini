@@ -13,7 +13,7 @@ import {
   writeSendDebugSnapshot,
   writeSendNetworkSnapshot,
 } from './session-store.mjs';
-import { formatTurnsForPrompt, readRecentTurns, validateWorkspaceFileSandbox } from './transcript-parser.mjs';
+import { formatTurnsForPrompt, readRecentTurns, resolveSessionBrainRoot, validateWorkspaceFileSandbox } from './transcript-parser.mjs';
 import { createRepoBootstrapFile, createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
 import { loadWorkspaceSddManifest, normalizePartnerSkillName } from './sdd-manifest-schema.mjs';
@@ -1584,7 +1584,7 @@ const IMAGE_UPLOAD_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.b
 export function resolveSafeWorkspaceAttachments(
   workspaceRoot,
   relPaths = [],
-  { maxBytes = DEFAULT_WORKSPACE_ATTACHMENT_MAX_BYTES } = {}
+  { maxBytes = DEFAULT_WORKSPACE_ATTACHMENT_MAX_BYTES, brainRoot = '' } = {}
 ) {
   if (!Array.isArray(relPaths) || relPaths.length === 0) return [];
 
@@ -1601,9 +1601,15 @@ export function resolveSafeWorkspaceAttachments(
   const resolved = [];
 
   for (const rel of uniqueInputs) {
-    const check = validateWorkspaceFileSandbox(workspaceRoot, rel, { maxBytes });
+    const check = validateWorkspaceFileSandbox(workspaceRoot, rel, { maxBytes, brainRoot });
     if (!check.ok) {
-      if (check.reason === 'outside_workspace' || check.reason === 'sensitive_file' || check.reason === 'ignored_path') {
+      if (
+        check.reason === 'outside_workspace'
+        || check.reason === 'sensitive_file'
+        || check.reason === 'ignored_path'
+        || check.reason === 'brain_sidecar'
+        || check.reason === 'disallowed_brain_ext'
+      ) {
         throw new Error(`不允许附带工作区外或受限文件: ${rel}`);
       }
       if (check.reason === 'too_large') {
@@ -2334,9 +2340,16 @@ export async function sendToGemini(page, payload, deps) {
   const includeGitDiff = Boolean(payload?.includeGitDiff);
   const geminiTool = payload?.geminiTool || '';
 
+  const sessionBrainRoot = deps.brainRoot !== undefined
+    ? deps.brainRoot
+    : resolveSessionBrainRoot({
+        transcriptPath: activeSession?.transcriptPath || '',
+        conversationId,
+      });
   const resolvedWorkspaceAttachments = resolveSafeWorkspaceAttachments(
     workspaceRoot,
-    workspaceAttachmentPaths
+    workspaceAttachmentPaths,
+    { brainRoot: sessionBrainRoot }
   );
 
   const includeGitPulse = rawTextOverride === null && Boolean(payload?.includeGitPulse);

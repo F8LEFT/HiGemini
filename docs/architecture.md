@@ -46,7 +46,7 @@
 +-------------------------------------------▼-------------------------------------------+
 | L1 纯净解析与校验核心域 (pure-core — 仅依赖 Node 标准库, 受 domain-purity.test 守卫)  |
 |  ├── src/context-sanitizer.mjs    : 零宽字符/本地协议洗白、祈使句折叠、端口/PID 中性化|
-|  ├── src/transcript-parser.mjs    : JSONL 逆向解析、6类语义打标、短代码块豁免截断     |
+|  ├── src/transcript-parser.mjs    : JSONL 逆向解析、6类语义打标、短代码块豁免截断、brain:// 窄白名单|
 |  ├── src/sdd-manifest-schema.mjs  : .agents/sdd-manifest.json 沙箱校验与风险路径分类  |
 |  ├── src/repo-inspector.mjs       : 零额度工作区拓扑嗅探与宪章初始化上下文打包        |
 |  └── src/handoff-indexer.mjs      : 收割文档交接索引构建、目标文件与符号行号预定位    |
@@ -68,6 +68,7 @@
 - **Hook 零额度追踪**：通过 `SessionStart`、`PreInvocation`、`Stop` 钩子同步活跃 `conversationId` 与 `transcript.jsonl` 路径，并静默保活单例守护进程（端口 `19224`）。
 - **状态原子落盘**：`session-store.mjs` 在写入 `~/.gemini/hi-gemini/sessions.json` 时使用同目录临时文件加原子 `rename`，避免 Hook 短进程与常驻守护进程并发写产生竞态覆盖。
 - **单标签页操作串行化**：针对同一绑定 Gemini 标签页的组装发送、汇总与提取回传操作在守护进程侧保持互斥保护，并在发送附件时仅限定检测 `input-area-v2` 内可见进度指示器，避免页外隐藏 `<mat-progress-spinner>` 造成假死等待。
+- **单会话 Artifact 引用与直传（`brain://`）**：`transcript-parser.mjs` 与 `gemini-sender.mjs` 通过 `resolveSessionBrainRoot()` 仅锁定当前会话自身的 `~/.gemini/antigravity/brain/<conversationId>/`，在三层过滤（黑名单子目录/隐藏与敏感文件 → 剔除 `*.metadata.json` / `*.resolved*` / `*.tmp` / `*.lock` → 10 类文档/图片扩展名白名单且 `<= 20MB`）下放行 `brain://<rel>` 快捷引用与直传附件；HUD 以 `🧠` 图标区分。
 
 ### 3.3 SDD 四路动态联动与 `/apply-gemini` 三路分诊
 - 当目标工作区存在 `.agents/sdd-manifest.json` 时，守护进程与 HUD 自动激活：① `@项目` 权威文档快捷包与按会话 `sentBundleKeys` 增量预挂；② Git 变更文件的 `L4宪章` / `核心域` / `契约` / `迁移` 风险标签；③ `👁️ 摘要` 基于 `gateCommands` 的 `[门禁]` 标签（`[排错]` 优先于 `[门禁]`）与红线词防误删保护；④ 发送端按 `executionWorkflow.layerOrder` 注入模块清单顺序提示。
