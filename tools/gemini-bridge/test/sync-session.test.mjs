@@ -256,3 +256,75 @@ test('sync_session.mjs tracks multiple workspaces in global sessions.json and re
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test('sync_session.mjs preserves workspacePrefs and per-session coldStartDismissed across hooks', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'ag-hook-preserve-'));
+  const globalDir = path.join(tmpRoot, 'global');
+  const ws = path.join(tmpRoot, 'FquantMobile');
+  try {
+    fs.mkdirSync(globalDir, { recursive: true });
+    fs.mkdirSync(ws, { recursive: true });
+    const sessionsPath = path.join(globalDir, 'sessions.json');
+    const resolvedWs = path.resolve(ws);
+    fs.writeFileSync(
+      sessionsPath,
+      JSON.stringify({
+        lastActiveConversationId: 'conv-preserve',
+        sessions: {
+          'conv-preserve': {
+            conversationId: 'conv-preserve',
+            transcriptPath: path.join(ws, 't.jsonl'),
+            workspaceRoot: resolvedWs,
+            workspaceName: 'FquantMobile',
+            hookEventName: 'Stop',
+            coldStartDismissed: true,
+            updatedAt: 1000,
+          },
+        },
+        workspacePrefs: {
+          [resolvedWs]: {
+            partnerSkill: 'fquantmobile-partner',
+            updatedAt: 1000,
+          },
+        },
+      }, null, 2) + '\n',
+      'utf8'
+    );
+
+    for (const [hookEventName, extra] of [
+      ['SessionStart', {}],
+      ['PreInvocation', { invocationNum: 0 }],
+      ['Stop', {}],
+    ]) {
+      const stdout = execFileSync(process.execPath, [HOOK_SCRIPT], {
+        input: JSON.stringify({
+          conversationId: 'conv-preserve',
+          workspacePaths: [ws],
+          transcriptPath: path.join(ws, 't.jsonl'),
+          hookEventName,
+          ...extra,
+        }),
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          GEMINI_BRIDGE_NO_AUTOSTART: '1',
+          HI_GEMINI_GLOBAL_DIR: globalDir,
+        },
+      });
+      assert.deepEqual(JSON.parse(stdout.trim()), {});
+      const after = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
+      assert.deepEqual(
+        after.workspacePrefs?.[resolvedWs],
+        { partnerSkill: 'fquantmobile-partner', updatedAt: 1000 },
+        `Hook ${hookEventName} must preserve workspacePrefs`
+      );
+      assert.equal(
+        after.sessions?.['conv-preserve']?.coldStartDismissed,
+        true,
+        `Hook ${hookEventName} must preserve coldStartDismissed`
+      );
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});

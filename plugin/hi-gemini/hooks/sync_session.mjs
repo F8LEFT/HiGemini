@@ -100,14 +100,16 @@ function upsertGlobalSessionBestEffort(record) {
     if (!record || !record.conversationId) return;
     const globalDir = getGlobalDir();
     const sessionsPath = path.join(globalDir, 'sessions.json');
-    let state = { lastActiveConversationId: '', sessions: {} };
+    let state = { lastActiveConversationId: '', sessions: {}, workspacePrefs: {} };
     if (fs.existsSync(sessionsPath)) {
       try {
         const parsed = JSON.parse(fs.readFileSync(sessionsPath, 'utf8'));
         if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
           state = {
+            ...parsed,
             lastActiveConversationId: typeof parsed.lastActiveConversationId === 'string' ? parsed.lastActiveConversationId : '',
             sessions: parsed.sessions && typeof parsed.sessions === 'object' && !Array.isArray(parsed.sessions) ? parsed.sessions : {},
+            workspacePrefs: parsed.workspacePrefs && typeof parsed.workspacePrefs === 'object' && !Array.isArray(parsed.workspacePrefs) ? parsed.workspacePrefs : {},
           };
         }
       } catch {}
@@ -115,6 +117,7 @@ function upsertGlobalSessionBestEffort(record) {
     const prev = state.sessions[record.conversationId] || {};
     const workspaceRoot = record.workspaceRoot || prev.workspaceRoot || '';
     state.sessions[record.conversationId] = {
+      ...prev,
       conversationId: record.conversationId,
       transcriptPath: record.transcriptPath || prev.transcriptPath || '',
       workspaceRoot,
