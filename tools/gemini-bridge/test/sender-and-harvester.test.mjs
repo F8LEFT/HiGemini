@@ -3203,6 +3203,11 @@ test('prependPartnerSkillMention and buildPrompt handle @skill prefixing, dedupl
     prependPartnerSkillMention('参考（@hi-gemini-partner）分析', 'hi-gemini-partner'),
     '参考（@hi-gemini-partner）分析'
   );
+  // Backtick-quoted literal mention inside body must still get top-level @<skill> prepended
+  assert.equal(
+    prependPartnerSkillMention('保持仅在包含 `@hi-gemini-partner` 时加载', 'hi-gemini-partner'),
+    '@hi-gemini-partner\n\n保持仅在包含 `@hi-gemini-partner` 时加载'
+  );
   // Non-collision with longer skill slug or email-like token
   assert.equal(
     prependPartnerSkillMention('看看 @hi-gemini-partner-v2 和 foo@hi-gemini-partner', 'hi-gemini-partner'),

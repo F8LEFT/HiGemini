@@ -684,15 +684,16 @@ test('hud.html and hud.js expose Partner Skill cold-start controls and pass life
     'ag-skill-name-input',
     'ag-skill-save-btn',
     'ag-skill-init-btn',
+    'ag-skill-act-sync',
     'ag-skill-act-distill',
-    'ag-skill-act-calibrate',
     'ag-skill-act-handoff',
-    'ag-skill-act-reinit',
     'ag-skill-act-rename',
     'ag-skill-act-unbind',
   ]) {
     assert.ok(ids.has(id), `Expected Partner Skill DOM id in hud.html AST: ${id}`);
   }
+  assert.equal(ids.has('ag-skill-act-calibrate'), false, 'ag-skill-act-calibrate must be merged into ag-skill-act-sync');
+  assert.equal(ids.has('ag-skill-act-reinit'), false, 'ag-skill-act-reinit must be merged into ag-skill-act-sync');
 
   const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
   const handleSendMatch = js.match(/async function handleSend\(\)\s*\{([\s\S]*?)\n  \}\n\n  async function handleHarvest/);
@@ -707,21 +708,39 @@ test('hud.html and hud.js expose Partner Skill cold-start controls and pass life
   assert.ok(js.includes("rpc('setPartnerSkill'"));
   assert.ok(js.includes("rpc('setColdStartDismissed'"));
 
-  // Verify Golden 4-file pack, init vs reinit split, and Gotchas preservation wording
+  // Verify Golden 4-file pack, consolidated sync branch, no body @mention dedupe trap, and handoff switch
   assert.ok(js.includes("state.workspaceFiles.push('specs/README.md')"), 'attachSkillArchitectureContext must append specs/README.md when hasSpecsReadme is true');
-  assert.ok(js.includes("prefillSkillLifecyclePrompt('reinit')"), '#ag-skill-act-reinit must route to reinit mode');
-  const reinitBranch = js.match(/else if \(kind === 'reinit'\) \{([\s\S]*?)\n    \} else if \(kind === 'distill'\)/);
-  assert.ok(reinitBranch, 'reinit branch missing in prefillSkillLifecyclePrompt');
-  assert.ok(reinitBranch[1].includes('state.usePartnerSkill = true'), 'reinit must prefix @<skillName>');
-  assert.ok(reinitBranch[1].includes('保留旧版有效 Gotchas'), 'reinit must preserve existing Gotchas');
-  assert.ok(reinitBranch[1].includes('请勿抄进'), 'reinit must forbid copying git commit logs into SKILL.md');
+  assert.ok(js.includes("prefillSkillLifecyclePrompt('sync')"), '#ag-skill-act-sync must route to sync mode');
 
-  const initBranch = js.match(/if \(kind === 'init'\) \{([\s\S]*?)\n    \} else if \(kind === 'reinit'\)/);
+  const initBranch = js.match(/if \(kind === 'init'\) \{([\s\S]*?)\n    \} else if \(kind === 'sync'\)/);
   assert.ok(initBranch, 'init branch missing in prefillSkillLifecyclePrompt');
   assert.ok(initBranch[1].includes('state.usePartnerSkill = false'), 'first-time init must NOT prefix nonexistent @<skillName>');
+  assert.equal(initBranch[1].includes('四层目录分层'), false, 'init must not hardcode four-layer topology');
+  assert.ok(initBranch[1].includes('120~150'), 'init must guide 120~150 line budget');
+  assert.ok(initBranch[1].includes('80 字以内'), 'init must enforce <= 80-char explicit-only description');
+  assert.ok(initBranch[1].includes('被动记忆技能，仅限显式点名调用'), 'init must embed passive explicit-only description wording');
+  assert.ok(initBranch[1].includes('双屏二阶段协作规约'), 'init must include dual-pane two-phase convention');
 
-  const calibrateBranch = js.match(/else if \(kind === 'calibrate'\) \{([\s\S]*?)\n    \} else if \(kind === 'handoff'\)/);
-  assert.ok(calibrateBranch, 'calibrate branch missing in prefillSkillLifecyclePrompt');
-  assert.ok(calibrateBranch[1].includes('保留旧版有效 Gotchas'), 'calibrate must preserve existing Gotchas');
-  assert.ok(calibrateBranch[1].includes('请勿把提交流水写入'), 'calibrate must forbid writing git commit logs into SKILL.md');
+  const syncBranch = js.match(/else if \(kind === 'sync'\) \{([\s\S]*?)\n    \} else if \(kind === 'distill'\)/);
+  assert.ok(syncBranch, 'sync branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(syncBranch[1].includes('state.usePartnerSkill = true'), 'sync must prefix @<skillName>');
+  assert.ok(syncBranch[1].includes('从 0 创建') && syncBranch[1].includes('原地覆盖校准'), 'sync must cover both 0-to-1 creation and existing calibration');
+  assert.ok(syncBranch[1].includes('80 字以内'), 'sync must enforce <= 80-char explicit-only description');
+  assert.ok(syncBranch[1].includes('保留旧版独有实战 Gotchas'), 'sync must preserve existing unique Gotchas');
+  assert.ok(syncBranch[1].includes('请勿把提交流水'), 'sync must forbid copying git commit logs into SKILL.md');
+  const syncBodyWithoutBacktickMentions = syncBranch[1].replace(/\\`@\$\\{skillName\\}\\`|\\`@\$\{skillName\}\\`/g, '');
+  assert.equal(syncBodyWithoutBacktickMentions.includes('@${skillName}'), false, 'sync body must only mention @${skillName} inside backticks so sender still prepends top-level @');
+
+  const distillBranch = js.match(/else if \(kind === 'distill'\) \{([\s\S]*?)\n    \} else if \(kind === 'handoff'\)/);
+  assert.ok(distillBranch, 'distill branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(distillBranch[1].includes('state.usePartnerSkill = true'), 'distill must prefix @<skillName>');
+  assert.ok(distillBranch[1].includes('保持 frontmatter'), 'distill must lock frontmatter description against keyword drift');
+  assert.equal(distillBranch[1].includes('- 我在下面补一句：'), false, 'distill must not leave dangling colon line');
+  assert.ok(distillBranch[1].includes('\\n`;'), 'distill must end with trailing newline for cursor placement');
+  assert.equal(distillBranch[1].includes('@${skillName}'), false, 'distill body must not contain @${skillName}');
+
+  const handoffBranch = js.match(/else if \(kind === 'handoff'\) \{([\s\S]*?)\n    \}\n    setSkillPopoverOpen/);
+  assert.ok(handoffBranch, 'handoff branch missing in prefillSkillLifecyclePrompt');
+  assert.ok(handoffBranch[1].includes('state.usePartnerSkill = false'), 'handoff must NOT auto-prefix @<skillName> in a long dying session');
+  assert.ok(handoffBranch[1].includes('\\`@${skillName}\\`'), 'handoff must keep literal @${skillName} in starter-line clause');
 });

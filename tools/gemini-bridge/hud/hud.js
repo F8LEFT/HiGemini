@@ -161,10 +161,9 @@
   const skillInitBtn = $('ag-skill-init-btn');
   const skillMenu = $('ag-skill-menu');
   const skillPopMeta = $('ag-skill-pop-meta');
+  const skillActSync = $('ag-skill-act-sync');
   const skillActDistill = $('ag-skill-act-distill');
-  const skillActCalibrate = $('ag-skill-act-calibrate');
   const skillActHandoff = $('ag-skill-act-handoff');
-  const skillActReinit = $('ag-skill-act-reinit');
   const skillActRename = $('ag-skill-act-rename');
   const skillActUnbind = $('ag-skill-act-unbind');
   const toolCanvasBtn = $('ag-tool-canvas');
@@ -1085,8 +1084,8 @@
         : (ctxKind === 'constitution'
             ? '已附带当前项目的核心规范文档与 Git 基线锚点'
             : '已附带仓库结构指纹、README 摘要与 Git 基线锚点');
-      text = `我想为 ${projectLabel} 从 0 创建一个叫 \`${skillName}\` 的个人 Skill（${ctxHint}），方便以后新开会话冷启动快速对齐背景。\n\n请帮我按“快慢分离”原则直接创建 \`${skillName}\`：\n1. **只沉淀慢变量**：项目定位、四层目录分层与职责边界、不可违反的工程约束、验证门禁命令、里程碑全貌，以及 frontmatter \`description\` 里的模块名/文件名检索关键词；\n2. **基线锚点与快变量边界**：可在 Skill 头部保留 1 行代码基线锚点（\`版本 / 分支 @ commit\`）；但不要写入 Git 提交流水、临时分支、具体行号、未完成的 TODO 或尚未验证的猜想；\n3. 完成后简要列出 Skill 里沉淀了哪些模块。`;
-    } else if (kind === 'reinit') {
+      text = `我想为 ${projectLabel} 从 0 创建一个叫 \`${skillName}\` 的个人 Skill（${ctxHint}），作为跨会话架构记忆库（仅通过 \`@${skillName}\` 手动显式唤醒，不希望日常对话自动触发）。\n\n请帮我按“快慢分离”原则直接创建 \`${skillName}\`（全文控制在 120~150 行内）：\n1. **纯显式 \`description\`（防全账号串台）**：frontmatter \`description\` 控制在 80 字以内，不罗列任何目录名、文件名、业务术语或反面排除词，直接写为：“\`${projectLabel} 项目的跨会话架构记忆库（被动记忆技能，仅限显式点名调用）。仅当用户当前消息显式包含 @${skillName} 或 ${skillName} 时加载；未显式点名该技能名称的对话请勿自动触发。\`”；\`When to Use\` 同样只写显式唤醒后的协作职责；\n2. **只沉淀慢变量**：按项目真实代码拓扑提炼核心分层与单向依赖边界（勿套固定层数）、不可违反的工程约束与精确验证门禁命令；头部保留 1 行代码基线锚点（\`版本 / 分支 @ commit\`），请勿写入近期 Git 提交流水、临时分支、具体行号或未验证猜想；\n3. **双屏二阶段协作规约**：默认先给精炼判断、根因或方案取舍；确认收口后再按真实依赖序输出实际触及模块的【开发落地清单】（跳过无关层级并标明 \`Non-Goals\`；遇宪章先行或 UI 原型签收等前置人工门禁须分批截断回传，勿跨门禁连跑；响应交接胶囊时限 25 行内并附 \`@${skillName}\` 新窗口起手句）；\n4. **精简里程碑与实战 Gotchas**：用紧凑列表概括已封版底座与演进方向（不用排大号 Markdown 管道表格，注明实时进展以当轮记录为准）；\`Gotchas\` 聚焦契约生成顺序、配额/内存陷阱或静态守卫红线，不复读前文架构定义。完成后简述沉淀了哪些模块。`;
+    } else if (kind === 'sync') {
       const ctxKind = attachSkillArchitectureContext();
       state.usePartnerSkill = true;
       state.usePartnerSkillManual = true;
@@ -1095,25 +1094,15 @@
         : (ctxKind === 'constitution'
             ? '最新核心规范文档与 Git 变更雷达'
             : '最新仓库结构指纹、README 摘要与 Git 变更雷达');
-      text = `我想基于${ctxHint}，对现有的 \`${skillName}\` 做一次翻新重建（原地覆盖更新）。\n\n请按以下原则处理：\n1. **架构与门禁以最新附件为准**：同步更新目录拓扑、模块边界、硬约束、门禁命令与里程碑版图，并刷新头部 1 行代码基线锚点；\n2. **保留旧版有效 Gotchas**：请先读取当前 \`@${skillName}\` 里已沉淀的实战暗坑/避坑经验（尤其是尚未完整写入正式文档的细节），只要依然成立就择优保留，不要洗掉；\n3. **不写快变量与流水账**：附件里的近期 Git 提交仅作变动雷达对照，请勿抄进 \`SKILL.md\`；完成后简要说明保留了哪些旧经验、更新/删除了哪些条目。`;
+      text = `我附上了 ${projectLabel} 的最新资料（${ctxHint}），想请你帮我同步维护个人 Skill \`${skillName}\`（若我当前个人技能中还没有 \`${skillName}\`，请直接从 0 创建；若已存在，请先读取现有内容再原地覆盖校准，全文控制在 120~150 行左右）：\n1. **保持纯显式 \`description\`**：frontmatter \`description\` 维持 80 字以内的纯显式点名声明（仅在消息显式包含 \`@${skillName}\` 或 \`${skillName}\` 时加载，不罗列目录名、文件名、业务词或工作流口令），\`When to Use\` 亦不写通用触发词；\n2. **架构与门禁对齐最新附件**：按真实代码拓扑同步分层依赖边界、硬约束与验证门禁命令，刷新头部 1 行代码基线锚点，并用紧凑列表更新里程碑概况（避免易塌缩的大号管道表格）；保持双屏二阶段协作规约（先研判后输出裁剪清单、附 \`Non-Goals\`、前置人工门禁分批截断、25 行交接胶囊附 \`@${skillName}\` 起手句）；\n3. **保留旧版独有实战 Gotchas**：若 \`${skillName}\` 已存在，请择优保留其中尚未写进正式文档、但依然成立的实战避坑经验，清理已过时条目，避免与前文规则复读；\n4. **过滤快变量**：附件中的近期 Git 提交仅作变动雷达对照，请勿把提交流水、具体行号或临时 TODO 写进 \`SKILL.md\`。完成后简要告诉我新建或调整了哪几处。`;
     } else if (kind === 'distill') {
       state.usePartnerSkill = true;
       state.usePartnerSkillManual = true;
-      text = `我们刚对齐了几个长期有效的结论，想请你帮忙把它们原地合并更新进 \`${skillName}\`：\n- 仅记录**已确认 / 已验证落地**的经验、坑点或架构约束，删掉已被推翻的旧条目；\n- 不要写入临时任务进度或未验证猜想，尽量保持精简；\n- 我在下面补一句：`;
-    } else if (kind === 'calibrate') {
-      const ctxKind = attachSkillArchitectureContext();
-      state.usePartnerSkill = true;
-      state.usePartnerSkillManual = true;
-      const ctxHint = ctxKind === 'constitution-4pack'
-        ? '最新黄金四件套（AGENTS.md、constitution.md、architecture.md、specs/README.md）与 Git 变更雷达'
-        : (ctxKind === 'constitution'
-            ? '最新核心规范文档与 Git 变更雷达'
-            : '最新仓库概览快照与 Git 变更雷达');
-      text = `项目最近有结构性调整，我附上了${ctxHint}。想请你对比当前的 \`${skillName}\` 做一次原地校准：\n1. 替换掉已经过时或路径变动的架构描述，补齐新增的核心模块、约束或门禁命令，并刷新头部 1 行代码基线锚点；\n2. **保留旧版有效 Gotchas**：对 \`@${skillName}\` 中尚未写进正式文档、但依然成立的实战避坑经验予以保留，不要误删；\n3. 近期 Git 提交仅用于辅助定位新增/变动模块，请勿把提交流水写入 \`SKILL.md\`；完成后告诉我改了哪几处。`;
+      text = `我们刚对齐了几个长期有效的结论，想请你先读取现有的 \`${skillName}\`，把它们原地合并进去：\n- 仅合入**已确认 / 已验证落地**的避坑经验、协议细节或架构约束，顺手删掉已被推翻或重复的旧条目，保持篇幅精炼；\n- **保持 frontmatter \`description\` 原有的纯显式点名简短声明**，不要往 \`description\` 中追加新的业务词、文件名或排障关键词；\n- 不要写入单次任务进度、具体行号或未验证猜想。\n（若我在下方补充了指定重点，请优先按补充提炼；若下方为空，请直接从刚才这轮对话已拍板的结论中归纳，完成后简述更新了哪几条。）\n`;
     } else if (kind === 'handoff') {
-      state.usePartnerSkill = true;
+      state.usePartnerSkill = false;
       state.usePartnerSkillManual = true;
-      text = `这个窗口聊得比较长了，我准备开个新窗口继续推进。请帮我整理一份不超过 25 行的【跨窗交接胶囊】，方便我直接粘到新会话开头：\n- 当前基线与已确认结论（剔除中途放弃的想法）；\n- 接下来要推进的具体事项与明确不做项（Non-Goals）；\n- 最后给我一行适合新窗口开场粘贴的 \`@${skillName}\` 续聊起手句。`;
+      text = `这个窗口聊得比较长了，我准备切个新窗口继续推进。请帮我整理一份不超过 25 行的【跨窗交接胶囊】，方便我直接粘贴到新会话开场：\n1. 当前代码基线与本轮已拍板的结论（剔除中途放弃的设想）；\n2. 接下来待推进的具体事项与防回退边界（Non-Goals）；\n3. 最后附一行带 \`@${skillName}\` 的新窗口续聊起手句。`;
     }
     setSkillPopoverOpen(false);
     promptInput.value = text;
@@ -3107,28 +3096,22 @@
       }
     });
   }
+  if (skillActSync) {
+    skillActSync.addEventListener('click', (e) => {
+      e.stopPropagation();
+      prefillSkillLifecyclePrompt('sync');
+    });
+  }
   if (skillActDistill) {
     skillActDistill.addEventListener('click', (e) => {
       e.stopPropagation();
       prefillSkillLifecyclePrompt('distill');
     });
   }
-  if (skillActCalibrate) {
-    skillActCalibrate.addEventListener('click', (e) => {
-      e.stopPropagation();
-      prefillSkillLifecyclePrompt('calibrate');
-    });
-  }
   if (skillActHandoff) {
     skillActHandoff.addEventListener('click', (e) => {
       e.stopPropagation();
       prefillSkillLifecyclePrompt('handoff');
-    });
-  }
-  if (skillActReinit) {
-    skillActReinit.addEventListener('click', (e) => {
-      e.stopPropagation();
-      prefillSkillLifecyclePrompt('reinit');
     });
   }
   if (skillActRename) {
