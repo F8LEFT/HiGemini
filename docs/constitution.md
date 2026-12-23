@@ -51,6 +51,9 @@
    - 模式补充说明采用自然第一人称协作措辞（避免系统级强祈使句触发网页端外层分类器误拦）；基于 `lastSentPreset` 与 `sentBundleKeys` 实现「首轮注入 → 同预设连续追问不复读 → 中途切预设自动补转场说明与增量宪章包」。
 3. **原图/SVG/Canvas 无损收割**
    - 收割定稿须等待流式生成稳态后锁定最后一条回复，绕过半屏视口缩放直接提取原始全尺寸 PNG/SVG、右侧 Canvas 产物与 GFM Markdown 落盘至 `.antigravity/specs/`。
+4. **防风控 OS 级真实填送与自由提问默认态（BotGuard-Safe OS Fill & Free-Chat Default）**
+   - 默认处于 `intentModeId = 'none'`（自由提问态，4 个预设按需点选并在发送后自动复位），默认 `sender.autoSubmit: false` + `sender.osPaste: true`（自动填充，手动 `Enter` 发送）。
+   - Fill-only 模式严禁在 `.ql-editor` 上使用 `document.execCommand('insertText')` 或 CDP 合成鼠标/键盘事件；macOS 主路径采用真实 `MouseEvent` 校准 Quartz 坐标 + 三重护栏 `CGEvent` 点击（辅助功能 / 前台应用 / 窗口边界）+ 逐文件/文字系统级 `⌘V`（JXA 须用属性 `pb.clearContents;` 与全局 `delay()`），并保留零点击 `input_files` 安全降级。
 
 ---
 

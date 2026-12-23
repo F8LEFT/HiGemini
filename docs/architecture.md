@@ -19,7 +19,8 @@
 ```text
 +---------------------------------------------------------------------------------------+
 | L4 交互视图与宿主插件入口层 (hud-and-mcp-app / plugin-sync)                           |
-|  ├── tools/gemini-bridge/hud/{hud.html,hud.css,hud.js} : 页内 Shadow DOM 悬浮胶囊抽屉 |
+|  ├── tools/gemini-bridge/hud/{hud.html,hud.css,hud.js} : #ag-gemini-bridge-root Shadow DOM HUD|
+|  │                                  (top:58px, #ag-gen-subpill 监控副胶囊, MouseEvent 坐标校准) |
 |  ├── MCP App (app.html 全局控制台 / launcher.html 会话遥控卡, esbuild 构建)           |
 |  └── plugin/hi-gemini/ : Lifecycle Hooks (SessionStart/PreInvocation/Stop) & Skills   |
 +-------------------------------------------▲-------------------------------------------+
@@ -28,7 +29,8 @@
 | L3 守护进程与 CDP 协同编排层 (state-and-daemon)                                       |
 |  ├── src/index.mjs                : 单例守护进程、HTTP/RPC 路由、单 Tab 操作互斥编排   |
 |  ├── src/mode-resolver.mjs        : Mode A(19222优先)/Mode B(19223显式兜底)+noDefaults|
-|  ├── src/gemini-sender.mjs        : 预设文案拼装、input-area-v2 上传态判定与快速发送  |
+|  ├── src/gemini-sender.mjs        : 自由态/预设拼装、逐文件 OS ⌘V 上传与 ProcessFile 200 门禁、|
+|  │                                  autoSubmit:true 走 filechooser + processSession 预热门禁     |
 |  ├── Harvester & src/antigravity-injector.mjs : 流式稳态判定、无损收割与左屏指令预填  |
 |  └── src/window-tiler.mjs         : 冻结维护态 Mode B 显式窗口并排辅助脚本            |
 +-------------------------------------------▲-------------------------------------------+
@@ -37,7 +39,8 @@
 | L2 全局运行态存储与系统辅助层 (state-and-daemon — ~/.gemini/hi-gemini/)               |
 |  ├── src/session-store.mjs        : sessions.json (2000 LRU, chatId 1:1 映射,         |
 |  │                                  lastSentPreset, sentBundleKeys, .tmp+rename 原子写)|
-|  └── src/clipboard-helper.mjs     : readClipboardSnapshot() 无状态按需图像快照读取    |
+|  └── src/clipboard-helper.mjs     : readClipboardSnapshot() 无状态读图、UTF-8 pbcopy、JXA      |
+|                                     文件/PNG 剪贴板写入及受护栏 OS CGEvent 点击/⌘V 触发          |
 +-------------------------------------------▲-------------------------------------------+
                                             │ 纯函数调用 (严禁反向依赖 L2/L3/L4)
 +-------------------------------------------▼-------------------------------------------+
@@ -70,9 +73,15 @@
 - 当目标工作区存在 `.agents/sdd-manifest.json` 时，守护进程与 HUD 自动激活：① `@项目` 权威文档快捷包与按会话 `sentBundleKeys` 增量预挂；② Git 变更文件的 `L4宪章` / `核心域` / `契约` / `迁移` 风险标签；③ `👁️ 摘要` 基于 `gateCommands` 的 `[门禁]` 标签（`[排错]` 优先于 `[门禁]`）与红线词防误删保护；④ 发送端按 `executionWorkflow.layerOrder` 注入模块清单顺序提示。
 - 左屏 `/apply-gemini` 技能根据工作区与收割文档特征自动执行三路路由：**宪章初始化落盘**、**SDD 工作区 L1–L4 分级施工**、或**普通非 SDD 项目直接执行清单**。
 
+### 3.4 防风控 OS 级填送链路与诊断（BotGuard-Safe Fill & Diagnostics）
+- **默认填充链路（`autoSubmit: false` + `osPaste: true`）**：`hud.js` 被动监听可信 `MouseEvent`（`e.screenX - e.clientX`）校准多屏 Retina Quartz 原点 → 首个附件执行一次受护栏保护的 macOS `CGEvent` 真实点击聚焦 `.ql-editor`（校验辅助功能权限、前台应用与窗口边界）→ **逐个文件顺序**写入 `NSURL` 并触发系统级 `⌘V`（Gemini Web 单次多文件 `⌘V` 会丢弃后续文件，故按 `baseline.loadingCount`/`previewCount` 严格增量判定并复用焦点；图片未触发时兜底 `NSPasteboardTypePNG`）→ 等 `ProcessFile 200` 与 `input-area-v2` 稳态落地后，通过 UTF-8 `pbcopy` 写入提示词并调用 `triggerOsPaste`（真实点击 + 可选 `⌘A` + `⌘V`）自动填入，等待用户手动按 `Enter` 发送。
+- **降级顺序与旧路径边界**：若 OS 粘贴受阻（非 macOS、未授权辅助功能、非前台或未检测到上传），先降级零 CDP 点击的隐藏 `<input type="file">`（`input_files`），最后才回退 `filechooser`（以及纯图片的合成粘贴）。`autoSubmit: true`（如 `✦ 汇总并回传`）保留 `filechooser` + `createProcessSessionPreWarmGate`（等待 `init` → `setup ofs=0` → `GET` 首响应 + `500ms` 缓冲）及 `#ag-gen-subpill` 首字看门狗。
+- **macOS JXA 规范与回传口令**：JXA 调用无参 ObjC 方法必须用属性访问 **`pb.clearContents;`**（严禁加 `()`），延时必须用全局 **`delay(...)`**（严禁 `app.delay(...)`）。收割回传口令固定为 `/apply-gemini @.antigravity/specs/spec-<ts>.md 请按规范执行`（`plugin/hi-gemini/skills/apply-gemini/SKILL.md` 保持纯英文以节省 Token）。
+- **排障入口**：每次发送诊断快照落盘于 `~/.gemini/hi-gemini/last_send_debug.json`（含 `uploadChannel` 与 `osPasteDiagnostics` 逐文件明细）；网络抓包日志 `last_send_network.json` 默认关闭（仅 `HI_GEMINI_NETWORK_DEBUG=1` 或显式开启时写盘）。
+
 ---
 
 ## 4. 构建、全局安装与自动化验证拓扑
 
-1. **源码与构建产物关系**：修改 MCP App 源码后须执行 `npm --prefix tools/gemini-bridge run build:mcp-app` 重新打包 `app.html` 与 `launcher.html`；修改 `plugin/hi-gemini/`、Hooks 或 Skills 后须执行 `npm --prefix tools/gemini-bridge run install:plugin` 同步至 `~/.gemini/config/plugins/hi-gemini`。
-2. **本地与 CI 同构测试**：所有测试基于 Node 原生 `node:test`（`tools/gemini-bridge/test/*.test.mjs`），涵盖纯函数净化、JSONL 逆向解析、剪贴板与 HUD DOM 生命周期、会话隔离、MCP App 服务、SDD Manifest 沙箱及 `domain-purity.test.mjs` 静态架构守卫，由 `.github/workflows/ci.yml` 在每次 Push / PR 时自动执行。
+1. **源码与构建产物关系**：修改 MCP App 源码后须执行 `npm --prefix tools/gemini-bridge run build:mcp-app` 重新打包 `app.html` 与 `launcher.html`；修改 `plugin/hi-gemini/`、Hooks 或 Skills 后须执行 `npm --prefix tools/gemini-bridge run install:plugin` 同步至 `~/.gemini/config/plugins/hi-gemini`；修改守护进程或 HUD 后须重启在线 Mode A daemon 并用 `./scripts/doctor.sh` 验证生效。
+2. **本地与 CI 同构测试**：所有测试基于 Node 原生 `node:test`（`tools/gemini-bridge/test/*.test.mjs`），涵盖纯函数净化、JSONL 逆向解析、剪贴板/OS 键鼠护栏与 HUD DOM 生命周期、会话隔离、MCP App 服务、SDD Manifest 沙箱及 `domain-purity.test.mjs` 静态架构守卫（含 L1 纯净度、Trusted Types、`AGENTS.md <= 30` 行与 7 处版本号一致性校验），由 `.github/workflows/ci.yml` 在每次 Push / PR 时自动执行。

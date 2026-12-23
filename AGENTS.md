@@ -9,6 +9,7 @@ Authoritative docs live in [docs/constitution.md](docs/constitution.md), [docs/a
 4. **Non-Blocking HUD & Stateless Clipboard**: Keep HUD offset (`top: 58px`) without mutating Gemini native DOM and expand popovers downward within viewport bounds; zero background clipboard polling or disk hash files (read on-demand only while `UI走查` is expanded).
 5. **Global State & Gateway-Safe Attachments**: Store runtime state in `~/.gemini/hi-gemini/` via atomic writes (write to `<workspace>/.antigravity/specs/` only on harvest); maintain 1:1 session isolation and upload selected transcripts (`>=1` turn) as sanitized `.md` attachments.
 6. **Fail-Closed Path Sandbox**: Reject `..` traversal, external absolute paths, and `.env*` or credential files across `@项目` bundlers and SDD manifest loaders.
+7. **OS-Level Fill & BotGuard Safety**: Default `sender.autoSubmit: false` + `sender.osPaste: true` (manual `Enter`); forbid `execCommand('insertText')` and CDP clicks/keys on `.ql-editor` in fill-only mode. Use guarded macOS `CGEvent` click + per-file/text `⌘V` (JXA: `pb.clearContents;` property, global `delay()`).
 
 ## Tiered Change Workflow (L1–L4, see [specs/README.md](specs/README.md))
 - **L1 (Pure Bugfix / Tiny Tweak)**: Confirm root cause (`file:line`), write a Regression-First test (fails without fix), minimal diff -> single commit `fix(...)`.
@@ -20,4 +21,5 @@ Authoritative docs live in [docs/constitution.md](docs/constitution.md), [docs/a
 - **Syntax & Unit/Guardrail Tests**: `node --check <modified-files>` and `npm --prefix tools/gemini-bridge test` (includes `domain-purity.test.mjs`).
 - **MCP App Build** (when MCP App UI/server changes): `npm --prefix tools/gemini-bridge run build:mcp-app`.
 - **Plugin & Daemon Sync** (when `plugin/`, skills, hooks, or daemon runtime change): `npm --prefix tools/gemini-bridge run install:plugin` and `npm --prefix tools/gemini-bridge run check`.
-- **Environment & Live Smoke Check** (cross-layer CDP/HUD/harvester changes): run `./scripts/doctor.sh` and verify Mode A daemon readiness.
+- **Environment & Live Smoke Check** (cross-layer CDP/HUD/harvester changes): run `./scripts/doctor.sh`, restart the live Mode A daemon after daemon/HUD edits, and inspect `~/.gemini/hi-gemini/last_send_debug.json` (`uploadChannel`, `osPasteDiagnostics`) when debugging sends.
+- **Release Version Parity**: Keep all 7 version declarations aligned (`README.md`, `plugin.json`, `package.json`, `package-lock.json`, `mcp-app-server.mjs`, `client.mjs`, `launcher-client.mjs`; enforced by `domain-purity.test.mjs`).
