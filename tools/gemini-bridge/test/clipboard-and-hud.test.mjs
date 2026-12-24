@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot, triggerOsClickAt, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile } from '../src/clipboard-helper.mjs';
+import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot, triggerOsClickAt, triggerOsKeyCode, triggerOsMoveTo, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile } from '../src/clipboard-helper.mjs';
 import { parseHtmlToAst } from '../src/hud-injector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -745,4 +745,160 @@ test('hud.html and hud.js expose Partner Skill cold-start controls and pass life
   assert.ok(handoffBranch[1].includes('\\`@${skillName}\\`'), 'handoff must keep literal @${skillName} in starter-line clause');
 
   assert.ok(js.includes("function refIconForPath(relPath)") && js.includes("startsWith('brain://') ? '🧠'"), 'hud.js must visually distinguish brain:// artifact chips');
+});
+
+test('triggerOsMoveTo validates coordinates, enforces guards, posts mouse-moved only, and maps accessibility errors', async () => {
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const res = await triggerOsMoveTo({
+      x: 500,
+      y: 300,
+      platform: plat,
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false);
+    assert.deepEqual(res, {
+      ok: false,
+      reason: 'unsupported_platform',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    });
+  }
+
+  for (const bad of [{ x: NaN, y: 100 }, { x: 100, y: Infinity }]) {
+    let called = false;
+    const res = await triggerOsMoveTo({
+      ...bad,
+      platform: 'darwin',
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false);
+    assert.equal(res.reason, 'invalid_coordinates');
+  }
+
+  let capturedArgs = [];
+  const okRes = await triggerOsMoveTo({
+    x: 612.4,
+    y: 444.8,
+    allowedApps: ['Antigravity'],
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      assert.equal(cmd, 'osascript');
+      capturedArgs = args;
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.deepEqual(capturedArgs.slice(0, 3), ['-l', 'JavaScript', '-e']);
+  const jxa = capturedArgs[3];
+  assert.ok(jxa.includes('kCGEventMouseMoved'));
+  assert.ok(!jxa.includes('kCGEventLeftMouseDown'), 'triggerOsMoveTo must NOT post mouse down');
+  assert.ok(!jxa.includes('kCGEventLeftMouseUp'), 'triggerOsMoveTo must NOT post mouse up');
+  assert.ok(jxa.includes('delay(0.012)') && !jxa.includes('app.delay('), 'JXA must use global delay()');
+  assert.deepEqual(capturedArgs.slice(4), ['612', '445', 'Antigravity']);
+  assert.deepEqual(okRes, {
+    ok: true,
+    reason: 'moved',
+    frontmostApp: 'Antigravity',
+    method: 'os_cgevent_move',
+    needsAccessibilityPermission: false,
+  });
+
+  assert.equal((await triggerOsMoveTo({ x: 10, y: 10, platform: 'darwin', execFile: async () => ({ stdout: 'NOT_FRONTMOST:Safari\n' }) })).reason, 'not_frontmost');
+  assert.equal((await triggerOsMoveTo({ x: 10, y: 10, platform: 'darwin', execFile: async () => ({ stdout: 'OUT_OF_BOUNDS:Antigravity\n' }) })).reason, 'out_of_bounds');
+  const denied = await triggerOsMoveTo({ x: 10, y: 10, platform: 'darwin', execFile: async () => ({ stdout: 'ACCESSIBILITY_DENIED\n' }) });
+  assert.equal(denied.reason, 'accessibility_denied');
+  assert.equal(denied.needsAccessibilityPermission, true);
+});
+
+test('triggerOsKeyCode validates keyCode, supports modifiers, enforces frontmost guard, and maps accessibility errors', async () => {
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const res = await triggerOsKeyCode({
+      keyCode: 36,
+      platform: plat,
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false);
+    assert.equal(res.reason, 'unsupported_platform');
+  }
+
+  for (const badCode of [-1, 128, 999, NaN, 12.5]) {
+    let called = false;
+    const res = await triggerOsKeyCode({
+      keyCode: badCode,
+      platform: 'darwin',
+      execFile: async () => { called = true; return { stdout: 'OK:Antigravity\n' }; },
+    });
+    assert.equal(called, false);
+    assert.equal(res.reason, 'invalid_key_code');
+  }
+
+  // Return (36) without modifiers
+  let returnScript = '';
+  const returnRes = await triggerOsKeyCode({
+    keyCode: 36,
+    allowedApps: ['Antigravity'],
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      assert.equal(cmd, 'osascript');
+      returnScript = args[1];
+      assert.deepEqual(args.slice(2), ['Antigravity']);
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.ok(returnScript.includes('key code 36\n'));
+  assert.ok(!returnScript.includes('using {'));
+  assert.deepEqual(returnRes, {
+    ok: true,
+    reason: 'key_sent',
+    frontmostApp: 'Antigravity',
+    method: 'os_key_code',
+    keyCode: 36,
+    needsAccessibilityPermission: false,
+  });
+
+  // Escape (53) + modifier whitelist
+  let modScript = '';
+  const modRes = await triggerOsKeyCode({
+    keyCode: 53,
+    modifiers: ['command', 'Shift', 'invalid_mod', 'command'],
+    allowedApps: ['Antigravity'],
+    platform: 'darwin',
+    execFile: async (_cmd, args) => {
+      modScript = args[1];
+      return { stdout: 'OK:Antigravity\n' };
+    },
+  });
+  assert.equal(modRes.ok, true);
+  assert.ok(modScript.includes('key code 53 using {command down, shift down}'));
+
+  assert.equal((await triggerOsKeyCode({ keyCode: 53, platform: 'darwin', execFile: async () => ({ stdout: 'NOT_FRONTMOST:Finder\n' }) })).reason, 'not_frontmost');
+  const denied = await triggerOsKeyCode({
+    keyCode: 53,
+    platform: 'darwin',
+    execFile: async () => {
+      const err = new Error('osascript (-1719) assistive access');
+      err.stderr = err.message;
+      throw err;
+    },
+  });
+  assert.equal(denied.reason, 'accessibility_denied');
+  assert.equal(denied.needsAccessibilityPermission, true);
+});
+
+test('hud.js passes viewportOrigin for harvestLatest and newChat RPCs', () => {
+  const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
+  assert.match(js, /rpc\('harvestLatest',\s*\{[\s\S]*?viewportOrigin:\s*getViewportOriginSnapshot\(\)/);
+  assert.match(js, /rpc\('newChat',\s*\{[\s\S]*?viewportOrigin:\s*getViewportOriginSnapshot\(\)/);
+});
+
+test('hud.js defines isGeminiComposerFocused and skips redundant clickPoint when composer is already focused', () => {
+  const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
+  assert.ok(js.includes('function isGeminiComposerFocused()'), 'hud.js must define isGeminiComposerFocused()');
+  const pasteFnMatch = js.match(/async function pasteIntoGeminiComposerViaOs\([\s\S]*?\n  \}/);
+  assert.ok(pasteFnMatch, 'pasteIntoGeminiComposerViaOs not found in hud.js');
+  const body = pasteFnMatch[0];
+  assert.ok(body.includes('const alreadyFocused = isGeminiComposerFocused();'), 'must check composer focus before OS paste');
+  assert.ok(body.includes('const usedClickPoint = alreadyFocused ? null : clickPoint;'), 'must omit clickPoint when already focused');
+  assert.ok(body.includes('if (alreadyFocused && clickPoint)'), 'must support one-shot clickPoint retry when focused paste fails verification');
 });

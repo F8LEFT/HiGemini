@@ -2442,7 +2442,7 @@
           sendLabel.textContent = pasteOutcome.pasted ? '✅ 已填充' : '📋 已复制';
           showToast(pasteOutcome.toast, pasteOutcome.kind, pasteOutcome.duration);
         } else {
-          focusGeminiComposerDom();
+          if (!isGeminiComposerFocused()) focusGeminiComposerDom();
           sendLabel.textContent = '✅ 已填充';
           showToast(res.message || `✅ 已上传至 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
         }
@@ -2510,7 +2510,11 @@
       0
     );
     try {
-      const res = await rpc('harvestLatest', { summarizeFirst, pageUrl: location.href });
+      const res = await rpc('harvestLatest', {
+        summarizeFirst,
+        pageUrl: location.href,
+        viewportOrigin: getViewportOriginSnapshot(),
+      });
       if (res && res.state) applyServerState(res.state);
       const shortDone = res && res.deliveredVia === 'mode_a_cdp' ? '✅ 已预填至左屏' : '✅ 已回传';
       harvestBtn.textContent = shortDone;
@@ -2563,6 +2567,16 @@
     }
   }
 
+  function isGeminiComposerFocused() {
+    const el = findGeminiComposerEl();
+    if (!el) return false;
+    try {
+      return document.activeElement === el || (typeof el.contains === 'function' && el.contains(document.activeElement));
+    } catch {
+      return false;
+    }
+  }
+
   function focusGeminiComposerDom(options = {}) {
     const el = findGeminiComposerEl();
     if (!el || typeof el.focus !== 'function') return false;
@@ -2611,8 +2625,9 @@
     }
 
     const beforeText = getGeminiComposerText();
+    const alreadyFocused = isGeminiComposerFocused();
     const clickPoint = getGeminiComposerScreenPoint();
-    if (!clickPoint) {
+    if (!alreadyFocused && !clickPoint) {
       const focused = focusGeminiComposerDom({ selectExisting: beforeText.length > 0 });
       if (!focused) {
         return {
@@ -2626,17 +2641,42 @@
       await new Promise((r) => setTimeout(r, 80));
     }
 
-    const osRes = await rpc('triggerOsPaste', {
-      expectedLen: expectedText.length,
-      ...(clickPoint ? { clickPoint, selectAllBeforePaste: beforeText.length > 0 } : {}),
-      pageUrl: location.href,
-    }).catch((e) => ({ ok: false, reason: 'rpc_error', error: e && e.message ? e.message : String(e) }));
-
-    if (osRes && osRes.ok) {
+    const verifyComposerTextChanged = async () => {
       for (let i = 0; i < 5; i += 1) {
         await new Promise((r) => setTimeout(r, 50));
         const afterText = getGeminiComposerText();
         if (afterText.length > 0 && (beforeText.length === 0 || afterText !== beforeText)) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    const usedClickPoint = alreadyFocused ? null : clickPoint;
+    let osRes = await rpc('triggerOsPaste', {
+      expectedLen: expectedText.length,
+      ...(usedClickPoint ? { clickPoint: usedClickPoint, selectAllBeforePaste: beforeText.length > 0 } : {}),
+      pageUrl: location.href,
+    }).catch((e) => ({ ok: false, reason: 'rpc_error', error: e && e.message ? e.message : String(e) }));
+
+    if (osRes && osRes.ok) {
+      if (await verifyComposerTextChanged()) {
+        return {
+          pasted: true,
+          reason: 'os_pasted',
+          toast: `✅ 已自动粘贴至 Gemini 输入框${summary}${warn}，请按 Enter 发送`,
+          kind: 'success',
+          duration: 4500,
+        };
+      }
+      if (alreadyFocused && clickPoint) {
+        osRes = await rpc('triggerOsPaste', {
+          expectedLen: expectedText.length,
+          clickPoint,
+          selectAllBeforePaste: beforeText.length > 0,
+          pageUrl: location.href,
+        }).catch((e) => ({ ok: false, reason: 'rpc_error', error: e && e.message ? e.message : String(e) }));
+        if (osRes && osRes.ok && (await verifyComposerTextChanged())) {
           return {
             pasted: true,
             reason: 'os_pasted',
@@ -2646,14 +2686,16 @@
           };
         }
       }
-      focusGeminiComposerDom();
-      return {
-        pasted: false,
-        reason: 'paste_unverified',
-        toast: `✅ 提示词已复制到剪贴板${summary}${warn}，请点输入框按 ⌘V + Enter 发送`,
-        kind: 'success',
-        duration: 5500,
-      };
+      if (osRes && osRes.ok) {
+        focusGeminiComposerDom();
+        return {
+          pasted: false,
+          reason: 'paste_unverified',
+          toast: `✅ 提示词已复制到剪贴板${summary}${warn}，请点输入框按 ⌘V + Enter 发送`,
+          kind: 'success',
+          duration: 5500,
+        };
+      }
     }
 
     if (osRes && osRes.reason === 'accessibility_denied') {
@@ -2969,7 +3011,10 @@
   newChatBtn.addEventListener('click', async () => {
     setPopoverOpen(false);
     try {
-      const res = await rpc('newChat', {});
+      const res = await rpc('newChat', {
+        pageUrl: location.href,
+        viewportOrigin: getViewportOriginSnapshot(),
+      });
       state.lastSentUserInput = '';
       state.usePartnerSkillManual = false;
       state.coldStartDismissed = false;

@@ -17,7 +17,7 @@ import { formatTurnsForPrompt, readRecentTurns, resolveSessionBrainRoot, validat
 import { createRepoBootstrapFile, createWorkspaceBundleFile } from './workspace-bundler.mjs';
 import { sanitizeContextForWeb, stripZeroWidthChars } from './context-sanitizer.mjs';
 import { loadWorkspaceSddManifest, normalizePartnerSkillName } from './sdd-manifest-schema.mjs';
-import { triggerOsClickAt, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile, writeClipboardText } from './clipboard-helper.mjs';
+import { triggerOsClickAt, triggerOsKeyCode, triggerOsMoveTo, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile, writeClipboardText } from './clipboard-helper.mjs';
 
 export function extractGeminiChatId(url) {
   return extractChatIdFromUrl(url);
@@ -307,6 +307,301 @@ export async function findFirstVisibleLocator(page, selectors = [], timeoutMs = 
   return null;
 }
 
+const KEY_NAME_TO_MAC_KEYCODE = {
+  Enter: 36,
+  Escape: 53,
+};
+
+/**
+ * Resolves a locator's Quartz screen coordinates using the calibrated HUD viewportOrigin.
+ * Rejects tiny or off-screen rects and optionally scrolls into view first.
+ */
+export async function resolveLocatorScreenPoint(locator, viewportOrigin, options = {}) {
+  if (
+    !viewportOrigin
+    || !Number.isFinite(Number(viewportOrigin.x))
+    || !Number.isFinite(Number(viewportOrigin.y))
+    || !locator
+    || typeof locator.evaluate !== 'function'
+  ) {
+    return null;
+  }
+
+  const anchor = options?.anchor === 'composer' ? 'composer' : 'center';
+  const scrollIntoViewIfNeeded = Boolean(options?.scrollIntoViewIfNeeded);
+
+  const rect = await locator.evaluate((el, shouldScroll) => {
+    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
+    const readMetrics = () => {
+      const r = el.getBoundingClientRect();
+      const vw = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) ? window.innerWidth : 0;
+      const vh = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) ? window.innerHeight : 0;
+      return {
+        left: r.left,
+        top: r.top,
+        right: Number.isFinite(r.right) ? r.right : r.left + r.width,
+        bottom: Number.isFinite(r.bottom) ? r.bottom : r.top + r.height,
+        width: r.width,
+        height: r.height,
+        innerWidth: vw,
+        innerHeight: vh,
+      };
+    };
+    let m = readMetrics();
+    const outOfView = m.innerWidth > 0 && m.innerHeight > 0 && (
+      m.right <= 0 || m.left >= m.innerWidth || m.bottom <= 0 || m.top >= m.innerHeight
+    );
+    if (shouldScroll && outOfView && typeof el.scrollIntoView === 'function') {
+      try {
+        el.scrollIntoView({ block: 'center', inline: 'nearest' });
+        m = readMetrics();
+      } catch {
+        // ignore scroll errors
+      }
+    }
+    return m;
+  }, scrollIntoViewIfNeeded).catch(() => null);
+
+  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 4 || rect.height <= 4) {
+    return null;
+  }
+
+  const innerW = Number(rect.innerWidth || 0);
+  const innerH = Number(rect.innerHeight || 0);
+  if (innerW > 0 && innerH > 0) {
+    const right = Number.isFinite(rect.right) ? rect.right : rect.left + rect.width;
+    const bottom = Number.isFinite(rect.bottom) ? rect.bottom : rect.top + rect.height;
+    if (right <= 0 || rect.left >= innerW || bottom <= 0 || rect.top >= innerH) {
+      return null;
+    }
+  }
+
+  const localX = anchor === 'composer'
+    ? rect.left + Math.min(Math.max(24, rect.width * 0.35), Math.max(24, rect.width - 24))
+    : rect.left + rect.width * 0.5;
+  const localY = anchor === 'composer'
+    ? rect.top + Math.min(Math.max(10, rect.height * 0.5), Math.max(10, rect.height - 8))
+    : rect.top + rect.height * 0.5;
+
+  return {
+    x: Math.round(Number(viewportOrigin.x) + localX),
+    y: Math.round(Number(viewportOrigin.y) + localY),
+  };
+}
+
+/**
+ * Clicks a locator via guarded macOS CGEvent click when osContext allows,
+ * falling back to Playwright CDP click (and optionally DOM el.click()).
+ */
+export async function clickLocatorOsFirst(locator, osContext = null, fallbackOptions = {}) {
+  const anchor = fallbackOptions?.anchor || 'center';
+  const scrollIntoViewIfNeeded = Boolean(fallbackOptions?.scrollIntoViewIfNeeded);
+  const cdpTimeoutMs = Number.isFinite(fallbackOptions?.cdpTimeoutMs) ? fallbackOptions.cdpTimeoutMs : 2500;
+  const allowCdpFallback = fallbackOptions?.allowCdpFallback !== false;
+  const allowDomClickFallback = fallbackOptions?.allowDomClickFallback !== false;
+
+  const platform = osContext?.platform || process.platform;
+  if (osContext?.osInteractionEnabled && platform === 'darwin' && osContext?.viewportOrigin) {
+    const pt = await resolveLocatorScreenPoint(locator, osContext.viewportOrigin, {
+      anchor,
+      scrollIntoViewIfNeeded,
+    });
+    if (pt) {
+      const clickFn = typeof osContext.triggerOsClickAtFn === 'function'
+        ? osContext.triggerOsClickAtFn
+        : triggerOsClickAt;
+      const res = await Promise.resolve(clickFn({
+        x: pt.x,
+        y: pt.y,
+        allowedApps: osContext.allowedApps || ['Antigravity'],
+        platform,
+      })).catch(() => ({ ok: false }));
+      if (res?.ok) {
+        return { ok: true, method: 'os_cgevent_click', point: pt };
+      }
+    }
+  }
+
+  if (allowCdpFallback) {
+    try {
+      await locator.click({ timeout: cdpTimeoutMs });
+      return { ok: true, method: 'cdp_click' };
+    } catch {
+      if (allowDomClickFallback && typeof locator?.evaluate === 'function') {
+        try {
+          await locator.evaluate((el) => el.click());
+          return { ok: true, method: 'dom_click' };
+        } catch {
+          return { ok: false, method: 'failed' };
+        }
+      }
+    }
+  }
+
+  return { ok: false, method: 'failed' };
+}
+
+/**
+ * Hovers a locator via guarded macOS CGEvent mouse-move when osContext allows,
+ * falling back to Playwright CDP hover.
+ */
+export async function hoverLocatorOsFirst(locator, osContext = null, fallbackOptions = {}) {
+  const anchor = fallbackOptions?.anchor || 'center';
+  const scrollIntoViewIfNeeded = Boolean(fallbackOptions?.scrollIntoViewIfNeeded);
+  const cdpTimeoutMs = Number.isFinite(fallbackOptions?.cdpTimeoutMs) ? fallbackOptions.cdpTimeoutMs : 2000;
+
+  const platform = osContext?.platform || process.platform;
+  if (osContext?.osInteractionEnabled && platform === 'darwin' && osContext?.viewportOrigin) {
+    const pt = await resolveLocatorScreenPoint(locator, osContext.viewportOrigin, {
+      anchor,
+      scrollIntoViewIfNeeded,
+    });
+    if (pt) {
+      const moveFn = typeof osContext.triggerOsMoveToFn === 'function'
+        ? osContext.triggerOsMoveToFn
+        : triggerOsMoveTo;
+      const res = await Promise.resolve(moveFn({
+        x: pt.x,
+        y: pt.y,
+        allowedApps: osContext.allowedApps || ['Antigravity'],
+        platform,
+      })).catch(() => ({ ok: false }));
+      if (res?.ok) {
+        return { ok: true, method: 'os_cgevent_move', point: pt };
+      }
+    }
+  }
+
+  try {
+    await locator.hover({ timeout: cdpTimeoutMs });
+    return { ok: true, method: 'cdp_hover' };
+  } catch {
+    return { ok: false, method: 'failed' };
+  }
+}
+
+/**
+ * Sends a single key press via guarded macOS System Events key code when osContext allows,
+ * falling back to Playwright page.keyboard.press().
+ */
+export async function pressKeyOsFirst(page, keyName, osContext = null) {
+  const platform = osContext?.platform || process.platform;
+  const keyCode = KEY_NAME_TO_MAC_KEYCODE[String(keyName || '')];
+  if (osContext?.osInteractionEnabled && platform === 'darwin' && keyCode !== undefined) {
+    const keyFn = typeof osContext.triggerOsKeyCodeFn === 'function'
+      ? osContext.triggerOsKeyCodeFn
+      : triggerOsKeyCode;
+    const res = await Promise.resolve(keyFn({
+      keyCode,
+      allowedApps: osContext.allowedApps || ['Antigravity'],
+      platform,
+    })).catch(() => ({ ok: false }));
+    if (res?.ok) {
+      return { ok: true, method: 'os_key_code', keyCode };
+    }
+  }
+
+  try {
+    await page?.keyboard?.press?.(keyName);
+    return { ok: true, method: 'cdp_key' };
+  } catch {
+    return { ok: false, method: 'failed' };
+  }
+}
+
+/**
+ * Finds the first matching element that is both visible and inside the current viewport.
+ * Skips collapsed/off-screen elements (e.g. sidebar New Chat buttons pushed left of viewport).
+ */
+export async function findFirstVisibleInViewportLocator(page, selectors = [], timeoutMs = 2000) {
+  const list = Array.isArray(selectors) ? selectors : [selectors];
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+
+  while (Date.now() <= deadline) {
+    for (const sel of list) {
+      if (!sel) continue;
+      try {
+        const baseLoc = page.locator(sel);
+        const count = await baseLoc.count();
+        const hasNth = typeof baseLoc.nth === 'function';
+        for (let i = 0; i < count; i += 1) {
+          const item = hasNth ? baseLoc.nth(i) : baseLoc.first();
+          const visible = await item.isVisible().catch(() => false);
+          if (visible) {
+            let inViewport = true;
+            if (typeof item.evaluate === 'function') {
+              inViewport = await item.evaluate((el) => {
+                if (!el || typeof el.getBoundingClientRect !== 'function') return true;
+                const r = el.getBoundingClientRect();
+                if (r.width <= 4 || r.height <= 4) return false;
+                if (typeof window === 'undefined' || !Number.isFinite(window.innerWidth) || !Number.isFinite(window.innerHeight)) {
+                  return true;
+                }
+                if (window.innerWidth <= 0 || window.innerHeight <= 0) return true;
+                const right = Number.isFinite(r.right) ? r.right : r.left + r.width;
+                const bottom = Number.isFinite(r.bottom) ? r.bottom : r.top + r.height;
+                return right > 0 && r.left < window.innerWidth && bottom > 0 && r.top < window.innerHeight;
+              }).catch(() => true);
+            }
+            if (inViewport) {
+              return { locator: item, selector: sel };
+            }
+          }
+          if (!hasNth) break;
+        }
+      } catch {
+        // ignore invalid/transient selector errors
+      }
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 120));
+  }
+  return null;
+}
+
+/**
+ * Navigates to a blank Gemini chat by clicking the visible in-viewport New Chat button
+ * OS-first, falling back to page.goto(appUrl) if missing or URL does not clear chatId.
+ */
+export async function navigateToNewGeminiChat(page, selectors, options = {}) {
+  const {
+    appUrl = 'https://gemini.google.com/app',
+    navTimeoutMs = 20000,
+    buttonTimeoutMs = 2000,
+    settleTimeoutMs = 2000,
+    postClickSettleMs = 250,
+    pollIntervalMs = 80,
+    osContext = null,
+  } = options;
+
+  const newChat = await findFirstVisibleInViewportLocator(
+    page,
+    selectors?.gemini?.newChatButton || [],
+    buttonTimeoutMs
+  );
+  if (newChat) {
+    const clickRes = await clickLocatorOsFirst(newChat.locator, osContext, {
+      cdpTimeoutMs: 2500,
+      allowDomClickFallback: false,
+    });
+    if (clickRes.ok) {
+      const deadline = Date.now() + Math.max(0, settleTimeoutMs);
+      while (Date.now() < deadline && extractGeminiChatId(page.url())) {
+        await new Promise((r) => setTimeout(r, Math.max(10, pollIntervalMs)));
+      }
+      if (!extractGeminiChatId(page.url())) {
+        if (postClickSettleMs > 0) {
+          await new Promise((r) => setTimeout(r, postClickSettleMs));
+        }
+        return { ok: true, method: clickRes.method, selector: newChat.selector };
+      }
+    }
+  }
+
+  await page.goto(appUrl, { waitUntil: 'domcontentloaded', timeout: navTimeoutMs });
+  return { ok: true, method: 'page_goto' };
+}
+
 const activePageMonitors = new WeakMap();
 
 export function classifyGeminiNetworkUrl(url, method = 'GET') {
@@ -465,6 +760,7 @@ export async function interruptActiveGenerationIfNeeded(page, selectors = {}, op
   const settleBufferMs = Number.isFinite(options.settleBufferMs) ? Math.max(0, options.settleBufferMs) : 350;
   const postStopSyncGraceMs = Number.isFinite(options.postStopSyncGraceMs) ? Math.max(0, options.postStopSyncGraceMs) : 900;
   const pollIntervalMs = Number.isFinite(options.pollIntervalMs) ? Math.max(20, options.pollIntervalMs) : 120;
+  const osContext = options.osContext || null;
   const stopSelectors = Array.isArray(selectors?.gemini?.stopButton) && selectors.gemini.stopButton.length > 0
     ? selectors.gemini.stopButton
     : ["button[aria-label*='Stop' i]", "button[aria-label*='停止']", 'button.stop-button', "button[data-test-id='stop-button']"];
@@ -510,9 +806,11 @@ export async function interruptActiveGenerationIfNeeded(page, selectors = {}, op
   }
 
   try {
-    try {
-      await stopFound.locator.click({ timeout: 3000 });
-    } catch {
+    const clickRes = await clickLocatorOsFirst(stopFound.locator, osContext, {
+      cdpTimeoutMs: 3000,
+      allowDomClickFallback: false,
+    });
+    if (!clickRes.ok) {
       return { interrupted: false, alreadyIdle: false, settled: false, sawStopRpc, syncRpcFinished };
     }
 
@@ -1356,29 +1654,7 @@ async function focusInputViaPureDom(inputLocator) {
 }
 
 async function resolveComposerClickPoint(inputLocator, viewportOrigin) {
-  if (
-    !viewportOrigin
-    || !Number.isFinite(Number(viewportOrigin.x))
-    || !Number.isFinite(Number(viewportOrigin.y))
-    || !inputLocator
-    || typeof inputLocator.evaluate !== 'function'
-  ) {
-    return null;
-  }
-  const rect = await inputLocator.evaluate((el) => {
-    if (!el || typeof el.getBoundingClientRect !== 'function') return null;
-    const r = el.getBoundingClientRect();
-    return { left: r.left, top: r.top, width: r.width, height: r.height };
-  }).catch(() => null);
-  if (!rect || !Number.isFinite(rect.width) || !Number.isFinite(rect.height) || rect.width <= 4 || rect.height <= 4) {
-    return null;
-  }
-  const localX = rect.left + Math.min(Math.max(24, rect.width * 0.35), Math.max(24, rect.width - 24));
-  const localY = rect.top + Math.min(Math.max(10, rect.height * 0.5), Math.max(10, rect.height - 8));
-  return {
-    x: Math.round(Number(viewportOrigin.x) + localX),
-    y: Math.round(Number(viewportOrigin.y) + localY),
-  };
+  return resolveLocatorScreenPoint(inputLocator, viewportOrigin, { anchor: 'composer' });
 }
 
 async function isInputFocusedViaDom(inputLocator) {
@@ -1423,6 +1699,8 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     fileDetectTimeoutMs = 1500,
     imageDetectTimeoutMs = 2000,
     pollMs = 80,
+    alreadyFocusedViaOs = false,
+    initialClickDiagnostics = null,
   } = params;
 
   const hasViewportOrigin = Boolean(
@@ -1434,9 +1712,29 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     pastedViaFileUrl: 0,
     pastedViaImagePng: 0,
     fallbackCount: 0,
-    firstClick: null,
+    firstClick: initialClickDiagnostics
+      ? {
+          ok: Boolean(initialClickDiagnostics.ok),
+          reason: initialClickDiagnostics.reason || '',
+        }
+      : null,
     perFile: [],
   };
+
+  if (
+    initialClickDiagnostics
+    && !initialClickDiagnostics.ok
+    && (initialClickDiagnostics.reason === 'accessibility_denied' || initialClickDiagnostics.reason === 'not_frontmost')
+  ) {
+    diagnostics.fallbackCount = fileEntries.length;
+    return {
+      channel: '',
+      pastedCount: 0,
+      remainingEntries: [...fileEntries],
+      blocked: true,
+      diagnostics,
+    };
+  }
 
   const snapshotBaseline = async () => {
     const dom = await countAttachments(page, selectors).catch(() => ({ previewCount: 0, loadingCount: 0 }));
@@ -1460,14 +1758,14 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     return { usedOsClick: false, clickRes: null };
   };
 
-  let focusedOnce = false;
+  let focusedOnce = Boolean(alreadyFocusedViaOs);
   let blocked = false;
   const remainingEntries = [];
 
   for (let i = 0; i < fileEntries.length; i += 1) {
     const entry = fileEntries[i];
     const kind = entry.isImage ? 'image' : (entry.isMedia ? 'video' : 'doc');
-    const needFocus = i === 0 || !focusedOnce || !(await isInputFocusedViaDom(inputLocator));
+    const needFocus = !focusedOnce || !(await isInputFocusedViaDom(inputLocator));
     if (needFocus) {
       const focusState = await focusForOsPaste();
       if (focusState.usedOsClick) {
@@ -1656,6 +1954,8 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
     osPasteFileDetectMs = 1500,
     osPasteImageDetectMs = 2000,
     osPastePollMs = 80,
+    alreadyFocusedViaOs = false,
+    initialClickDiagnostics = null,
   } = options;
 
   const extraFileObjects = Array.isArray(extraDocFiles)
@@ -1740,6 +2040,8 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
         fileDetectTimeoutMs: osPasteFileDetectMs,
         imageDetectTimeoutMs: osPasteImageDetectMs,
         pollMs: osPastePollMs,
+        alreadyFocusedViaOs,
+        initialClickDiagnostics,
       });
       usedOsChannel = osRes.channel || '';
       osPasteDiagnostics = osRes.diagnostics || null;
@@ -1852,9 +2154,9 @@ async function isToolControlActive(locator) {
   )).catch(() => false);
 }
 
-async function dismissOpenMenus(page, times = 2) {
+async function dismissOpenMenus(page, times = 2, osContext = null) {
   for (let i = 0; i < times; i += 1) {
-    await page.keyboard.press('Escape').catch(() => {});
+    await pressKeyOsFirst(page, 'Escape', osContext).catch(() => {});
     if (i + 1 < times) await new Promise((r) => setTimeout(r, 80));
   }
 }
@@ -1900,23 +2202,35 @@ async function hasActiveToolChip(page, toolName, selectors) {
 
 export async function reconcileGeminiToolState(page, inputLocator, geminiTool, selectors, options = {}) {
   const focusSettleMs = Number.isFinite(options.focusSettleMs) ? Math.max(0, options.focusSettleMs) : 120;
-  if (inputLocator) {
-    await focusInputSafely(inputLocator);
+  const osContext = options.osContext || null;
+  const skipInitialFocus = Boolean(options.skipInitialFocus);
+  if (inputLocator && !skipInitialFocus) {
+    const focusRes = await clickLocatorOsFirst(inputLocator, osContext, {
+      anchor: 'composer',
+      cdpTimeoutMs: 3000,
+      allowDomClickFallback: false,
+    });
+    if (!focusRes.ok) {
+      await focusInputSafely(inputLocator);
+    }
     if (focusSettleMs > 0) {
       await new Promise((r) => setTimeout(r, focusSettleMs));
     }
   }
 
   if (!geminiTool) {
-    const cleared = await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
+    const cleared = await deactivateActiveGeminiTools(page, selectors, { osContext }).catch(() => 0);
     return { toolActivated: false, reused: false, cleared };
   }
 
-  const cleared = await deactivateActiveGeminiTools(page, selectors, { keepTool: geminiTool }).catch(() => 0);
+  const cleared = await deactivateActiveGeminiTools(page, selectors, { keepTool: geminiTool, osContext }).catch(() => 0);
   if (await hasActiveToolChip(page, geminiTool, selectors).catch(() => false)) {
     return { toolActivated: true, reused: true, cleared };
   }
-  const toolActivated = await activateGeminiTool(page, geminiTool, selectors);
+  const toolActivated = await activateGeminiTool(page, geminiTool, selectors, {
+    osContext,
+    menuOpenSettleMs: options.menuOpenSettleMs,
+  });
   return { toolActivated, reused: false, cleared };
 }
 
@@ -1925,6 +2239,7 @@ export async function deactivateActiveGeminiTools(page, selectors, options = {})
   if (closeSelectors.length === 0) return 0;
 
   const keepPattern = getToolMatchPattern(options?.keepTool);
+  const osContext = options?.osContext || null;
 
   let cleared = 0;
   for (let pass = 0; pass < 3; pass += 1) {
@@ -1960,7 +2275,7 @@ export async function deactivateActiveGeminiTools(page, selectors, options = {})
           if (keepPattern.test(label)) continue;
         }
 
-        await item.click({ timeout: 2000 }).catch(() => item.evaluate((el) => el.click()));
+        await clickLocatorOsFirst(item, osContext, { cdpTimeoutMs: 2000, allowDomClickFallback: true });
         cleared += 1;
         clickedInPass = true;
         await new Promise((r) => setTimeout(r, 150));
@@ -1973,7 +2288,9 @@ export async function deactivateActiveGeminiTools(page, selectors, options = {})
   return cleared;
 }
 
-export async function activateGeminiTool(page, toolName, selectors) {
+export async function activateGeminiTool(page, toolName, selectors, options = {}) {
+  const osContext = options?.osContext || null;
+  const menuOpenSettleMs = Number.isFinite(options?.menuOpenSettleMs) ? Math.max(0, options.menuOpenSettleMs) : 120;
   const toolSelectors = toolName === 'canvas'
     ? (selectors.gemini?.canvasToolButton || [])
     : toolName === 'deep_research'
@@ -1985,7 +2302,7 @@ export async function activateGeminiTool(page, toolName, selectors) {
   const direct = await findFirstVisibleLocator(page, toolSelectors, 600);
   if (direct) {
     if (await isToolControlActive(direct.locator)) return true;
-    await direct.locator.click({ timeout: 2500 }).catch(() => direct.locator.evaluate((el) => el.click()));
+    await clickLocatorOsFirst(direct.locator, osContext, { cdpTimeoutMs: 2500, allowDomClickFallback: true });
     await new Promise((r) => setTimeout(r, 250));
     return true;
   }
@@ -1994,17 +2311,20 @@ export async function activateGeminiTool(page, toolName, selectors) {
   const toolsBtn = await findFirstVisibleLocator(page, selectors.gemini?.uploadToolsButton || [], 1800);
   if (!toolsBtn) return false;
 
-  await toolsBtn.locator.click({ timeout: 2500 }).catch(() => toolsBtn.locator.evaluate((el) => el.click()));
+  await clickLocatorOsFirst(toolsBtn.locator, osContext, { cdpTimeoutMs: 2500, allowDomClickFallback: true });
+  if (osContext?.osInteractionEnabled && menuOpenSettleMs > 0) {
+    await new Promise((r) => setTimeout(r, menuOpenSettleMs));
+  }
   let menuItem = await findFirstVisibleLocator(page, toolSelectors, 500);
 
   if (!menuItem) {
     const moreItem = await findFirstVisibleLocator(page, selectors.gemini?.moreToolsMenuItem || [], 1500);
     if (moreItem) {
-      await moreItem.locator.hover({ timeout: 2000 }).catch(() => {});
+      await hoverLocatorOsFirst(moreItem.locator, osContext, { cdpTimeoutMs: 2000 });
       await new Promise((r) => setTimeout(r, 300));
       menuItem = await findFirstVisibleLocator(page, toolSelectors, 1000);
       if (!menuItem) {
-        await moreItem.locator.click({ timeout: 2000 }).catch(() => moreItem.locator.evaluate((el) => el.click()));
+        await clickLocatorOsFirst(moreItem.locator, osContext, { cdpTimeoutMs: 2000, allowDomClickFallback: true });
         menuItem = await findFirstVisibleLocator(page, toolSelectors, 1500);
       }
     }
@@ -2012,15 +2332,15 @@ export async function activateGeminiTool(page, toolName, selectors) {
 
   if (menuItem) {
     if (await isToolControlActive(menuItem.locator)) {
-      await dismissOpenMenus(page, 2);
+      await dismissOpenMenus(page, 2, osContext);
       return true;
     }
-    await menuItem.locator.click({ timeout: 2500 }).catch(() => menuItem.locator.evaluate((el) => el.click()));
+    await clickLocatorOsFirst(menuItem.locator, osContext, { cdpTimeoutMs: 2500, allowDomClickFallback: true });
     await new Promise((r) => setTimeout(r, 250));
     return true;
   }
 
-  await dismissOpenMenus(page, 2);
+  await dismissOpenMenus(page, 2, osContext);
   return false;
 }
 
@@ -2090,36 +2410,116 @@ async function pasteImagesIntoInput(page, inputLocator, images, selectors, timeo
 async function insertTextIntoInput(page, inputLocator, text, options = {}) {
   const preSendPauseMs = Number.isFinite(options.preSendPauseMs) ? Math.max(0, options.preSendPauseMs) : 240;
   const pasteVerifyDelayMs = Number.isFinite(options.pasteVerifyDelayMs) ? Math.max(0, options.pasteVerifyDelayMs) : 80;
+  const focusAfterClickMs = Number.isFinite(options.focusAfterClickMs) ? Math.max(0, options.focusAfterClickMs) : 80;
+  const osContext = options.osContext || null;
   const clipboardWriter = typeof options.writeClipboardText === 'function'
     ? options.writeClipboardText
     : writeClipboardText;
-  await focusInputSafely(inputLocator);
-
-  // Clear residual ghost/placeholder text using native lowercase keyboard shortcuts
-  const selectAllKey = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
-  const pasteKey = process.platform === 'darwin' ? 'Meta+v' : 'Control+v';
-  await page.keyboard?.press?.(selectAllKey)?.catch?.(() => {});
-  await page.keyboard?.press?.('Backspace')?.catch?.(() => {});
 
   let method = '';
-  const copied = await Promise.resolve(clipboardWriter(text)).catch(() => false);
-  if (copied && typeof page.keyboard?.press === 'function') {
-    let pasted = false;
-    try {
-      await page.keyboard.press(pasteKey);
-      pasted = true;
-    } catch {
-      pasted = false;
-    }
-    if (pasted) {
-      if (pasteVerifyDelayMs > 0) {
-        await new Promise((r) => setTimeout(r, pasteVerifyDelayMs));
+  const platform = osContext?.platform || process.platform;
+  const canTryOsPaste = Boolean(
+    osContext?.osInteractionEnabled
+    && platform === 'darwin'
+    && osContext?.viewportOrigin
+  );
+  let clipboardCopied = null;
+
+  if (canTryOsPaste) {
+    clipboardCopied = await Promise.resolve(clipboardWriter(text)).catch(() => false);
+    if (clipboardCopied) {
+      const alreadyFocused = Boolean(options.composerAlreadyFocused) && (await isInputFocusedViaDom(inputLocator));
+      const clickPoint = alreadyFocused
+        ? null
+        : await resolveLocatorScreenPoint(inputLocator, osContext.viewportOrigin, {
+            anchor: 'composer',
+          });
+      if (alreadyFocused || clickPoint) {
+        const existingLen = await inputLocator.evaluate((el) => (
+          String(el.innerText || el.textContent || el.value || '').trim().length
+        )).catch(() => 0);
+        const pasteFn = typeof osContext.triggerOsPasteShortcutFn === 'function'
+          ? osContext.triggerOsPasteShortcutFn
+          : triggerOsPasteShortcut;
+        const verifyPaste = async () => {
+          const verifyDeadline = Date.now() + Math.max(pasteVerifyDelayMs, 250);
+          let pastedLen = null;
+          while (true) {
+            pastedLen = await inputLocator.evaluate((el) => (
+              String(el.innerText || el.textContent || el.value || '').trim().length
+            )).catch(() => null);
+            if (typeof pastedLen !== 'number' || pastedLen > 0 || Date.now() >= verifyDeadline) {
+              break;
+            }
+            await new Promise((r) => setTimeout(r, 50));
+          }
+          return typeof pastedLen !== 'number' || pastedLen > 0;
+        };
+
+        let pasteRes = await Promise.resolve(pasteFn({
+          allowedApps: osContext.allowedApps || ['Antigravity'],
+          platform,
+          clickPoint,
+          selectAllBeforePaste: existingLen > 0,
+          focusAfterClickMs,
+          triggerOsClickAtFn: osContext.triggerOsClickAtFn,
+        })).catch(() => ({ ok: false }));
+        let verified = pasteRes?.ok ? await verifyPaste() : false;
+
+        if (!verified && alreadyFocused) {
+          const retryPoint = await resolveLocatorScreenPoint(inputLocator, osContext.viewportOrigin, {
+            anchor: 'composer',
+          });
+          if (retryPoint) {
+            pasteRes = await Promise.resolve(pasteFn({
+              allowedApps: osContext.allowedApps || ['Antigravity'],
+              platform,
+              clickPoint: retryPoint,
+              selectAllBeforePaste: existingLen > 0,
+              focusAfterClickMs,
+              triggerOsClickAtFn: osContext.triggerOsClickAtFn,
+            })).catch(() => ({ ok: false }));
+            verified = pasteRes?.ok ? await verifyPaste() : false;
+          }
+        }
+
+        if (verified) {
+          method = 'os_clipboard_paste';
+        }
       }
-      const pastedLen = await inputLocator.evaluate((el) => (
-        String(el.innerText || el.textContent || el.value || '').trim().length
-      )).catch(() => null);
-      if (typeof pastedLen !== 'number' || pastedLen > 0) {
-        method = 'clipboard_paste';
+    }
+  }
+
+  if (!method) {
+    await focusInputSafely(inputLocator);
+
+    // Clear residual ghost/placeholder text using native lowercase keyboard shortcuts
+    const selectAllKey = process.platform === 'darwin' ? 'Meta+a' : 'Control+a';
+    const pasteKey = process.platform === 'darwin' ? 'Meta+v' : 'Control+v';
+    await page.keyboard?.press?.(selectAllKey)?.catch?.(() => {});
+    await page.keyboard?.press?.('Backspace')?.catch?.(() => {});
+
+    const copied = clipboardCopied !== null
+      ? clipboardCopied
+      : await Promise.resolve(clipboardWriter(text)).catch(() => false);
+    if (copied && typeof page.keyboard?.press === 'function') {
+      let pasted = false;
+      try {
+        await page.keyboard.press(pasteKey);
+        pasted = true;
+      } catch {
+        pasted = false;
+      }
+      if (pasted) {
+        if (pasteVerifyDelayMs > 0) {
+          await new Promise((r) => setTimeout(r, pasteVerifyDelayMs));
+        }
+        const pastedLen = await inputLocator.evaluate((el) => (
+          String(el.innerText || el.textContent || el.value || '').trim().length
+        )).catch(() => null);
+        if (typeof pastedLen !== 'number' || pastedLen > 0) {
+          method = 'clipboard_paste';
+        }
       }
     }
   }
@@ -2153,6 +2553,7 @@ async function clickSendOrEnter(page, selectors, timeoutMs = 5000, options = {})
     ? Math.max(0, options.postEnabledSettleMs)
     : 0;
   const inputLocator = options.inputLocator || null;
+  const osContext = options.osContext || null;
   const deadline = Date.now() + timeoutMs;
   let sawDisabled = false;
 
@@ -2183,21 +2584,33 @@ async function clickSendOrEnter(page, selectors, timeoutMs = 5000, options = {})
             )).catch(() => true);
             if (stillActive > 0 || stillDisabled) continue;
           }
-          await loc.click({ timeout: 3000 });
-          return { sentVia: sel };
+          const clickRes = await clickLocatorOsFirst(loc, osContext, {
+            cdpTimeoutMs: 3000,
+            allowDomClickFallback: false,
+          });
+          if (clickRes.ok) {
+            return { sentVia: clickRes.method === 'os_cgevent_click' ? `os_click:${sel}` : sel };
+          }
         }
       } catch {
-        // Retry via native click rather than falling back to untrusted el.click()
+        // Retry via OS/native click rather than falling back to untrusted el.click()
       }
     }
     await new Promise((r) => setTimeout(r, 200));
   }
 
   if (inputLocator) {
-    await focusInputSafely(inputLocator);
+    const focusRes = await clickLocatorOsFirst(inputLocator, osContext, {
+      anchor: 'composer',
+      cdpTimeoutMs: 3000,
+      allowDomClickFallback: false,
+    });
+    if (!focusRes.ok && !(osContext?.osInteractionEnabled && (osContext?.platform || process.platform) === 'darwin' && osContext?.viewportOrigin)) {
+      await focusInputSafely(inputLocator);
+    }
   }
-  await page.keyboard.press('Enter');
-  return { sentVia: 'Enter' };
+  const keyRes = await pressKeyOsFirst(page, 'Enter', osContext);
+  return { sentVia: keyRes.method === 'os_key_code' ? 'os_enter' : 'Enter' };
 }
 
 function watchAndBindNewChatUrl(page, workspaceRoot, conversationId, transcriptPath, timeoutMs, onBound, syncGlobal = false, lastSentPreset = null, sentBundleKeys = [], coldStartDismissed = undefined) {
@@ -2306,16 +2719,33 @@ export async function sendToGemini(page, payload, deps) {
   const osClickRunner = typeof deps.triggerOsClickAt === 'function'
     ? deps.triggerOsClickAt
     : triggerOsClickAt;
+  const osMoveRunner = typeof deps.triggerOsMoveTo === 'function'
+    ? deps.triggerOsMoveTo
+    : triggerOsMoveTo;
+  const osKeyCodeRunner = typeof deps.triggerOsKeyCode === 'function'
+    ? deps.triggerOsKeyCode
+    : triggerOsKeyCode;
   const viewportOrigin = payload?.viewportOrigin && Number.isFinite(Number(payload.viewportOrigin.x)) && Number.isFinite(Number(payload.viewportOrigin.y))
     ? { x: Number(payload.viewportOrigin.x), y: Number(payload.viewportOrigin.y) }
     : null;
-  const osPasteEnabled = Boolean(!autoSubmit && config.sender?.osPaste === true);
+  const osInteractionEnabled = Boolean(config.sender?.osPaste === true);
+  const osPasteEnabled = Boolean(osInteractionEnabled && (!autoSubmit || viewportOrigin));
   const platform = deps.platform || process.platform;
   const allowedOsPasteApps = Array.isArray(deps.allowedOsPasteApps) && deps.allowedOsPasteApps.length > 0
     ? deps.allowedOsPasteApps
     : (Array.isArray(config.tiling?.antigravityProcessNames) && config.tiling.antigravityProcessNames.length > 0
         ? config.tiling.antigravityProcessNames
         : ['Antigravity']);
+  const osContext = {
+    osInteractionEnabled,
+    platform,
+    allowedApps: allowedOsPasteApps,
+    viewportOrigin,
+    triggerOsClickAtFn: osClickRunner,
+    triggerOsMoveToFn: osMoveRunner,
+    triggerOsKeyCodeFn: osKeyCodeRunner,
+    triggerOsPasteShortcutFn: osPasteShortcutRunner,
+  };
   const osPasteFocusSettleMs = Number.isFinite(config.sender?.osPasteFocusSettleMs)
     ? Math.max(0, config.sender.osPasteFocusSettleMs)
     : 80;
@@ -2531,15 +2961,11 @@ export async function sendToGemini(page, payload, deps) {
           await page.goto(binding.url, { waitUntil: 'domcontentloaded', timeout: navTimeout });
         }
       } else if (currentChatId) {
-        const newChat = await findFirstVisibleLocator(page, selectors.gemini?.newChatButton || [], 2000);
-        if (newChat) {
-          await newChat.locator.click().catch(async () => {
-            await page.goto(config.modeB.appUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout });
-          });
-          await new Promise((r) => setTimeout(r, 400));
-        } else {
-          await page.goto(config.modeB.appUrl, { waitUntil: 'domcontentloaded', timeout: navTimeout });
-        }
+        await navigateToNewGeminiChat(page, selectors, {
+          appUrl: config.modeB.appUrl,
+          navTimeoutMs: navTimeout,
+          osContext,
+        });
       }
     }
 
@@ -2549,6 +2975,7 @@ export async function sendToGemini(page, payload, deps) {
         timeoutMs: 8000,
         settleBufferMs: interruptSettleBufferMs,
         postStopSyncGraceMs,
+        osContext,
       });
     }
 
@@ -2558,14 +2985,39 @@ export async function sendToGemini(page, payload, deps) {
       throw new Error('未在 Gemini 页面找到输入框（请确认已登录并核对 config/selectors.json）');
     }
 
-    // 3. Reconcile sticky Gemini tool chips (skip synthetic input focus when fill-only & no tool requested)
-    let toolActivated = false;
-    if (autoSubmit || geminiTool) {
-      const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors);
-      toolActivated = Boolean(toolState.toolActivated);
-    } else {
-      await deactivateActiveGeminiTools(page, selectors).catch(() => 0);
+    // 2.5 Focus composer once via guarded OS click so collapsed sticky tool chips (e.g. Deep Research) expand
+    let initialComposerClick = null;
+    let composerFocusedViaOs = false;
+    const initialFocusSettleMs = osPasteFocusSettleMs > 0 ? Math.max(120, osPasteFocusSettleMs) : 0;
+    if (osInteractionEnabled && platform === 'darwin' && viewportOrigin) {
+      const composerPoint = await resolveComposerClickPoint(inputFound.locator, viewportOrigin);
+      if (composerPoint) {
+        const clickRes = await Promise.resolve(osClickRunner({
+          x: composerPoint.x,
+          y: composerPoint.y,
+          allowedApps: allowedOsPasteApps,
+          platform,
+        })).catch((err) => ({ ok: false, reason: 'click_error', error: err?.message || String(err) }));
+        initialComposerClick = {
+          ok: Boolean(clickRes?.ok),
+          reason: clickRes?.reason || '',
+        };
+        composerFocusedViaOs = Boolean(clickRes?.ok);
+        if (composerFocusedViaOs && initialFocusSettleMs > 0) {
+          await new Promise((r) => setTimeout(r, initialFocusSettleMs));
+        }
+      }
     }
+
+    // 3. Reconcile sticky Gemini tool chips (now visible even for plain sends after Step 2.5 OS focus)
+    const skipToolInitialFocus = composerFocusedViaOs || (!autoSubmit && !geminiTool);
+    const toolState = await reconcileGeminiToolState(page, inputFound.locator, geminiTool, selectors, {
+      osContext,
+      skipInitialFocus: skipToolInitialFocus,
+      focusSettleMs: initialFocusSettleMs,
+    });
+    const toolActivated = Boolean(toolState.toolActivated);
+    const toolMutated = Boolean(toolState.cleared > 0 || (toolState.toolActivated && !toolState.reused));
 
     // 4. Unified attachment upload (ephemeral upload listener when attachments exist; disk logging only when debug flag enabled)
     const totalAttachments = attachments.length + extraDocFiles.length;
@@ -2590,7 +3042,7 @@ export async function sendToGemini(page, payload, deps) {
         settleBufferMs: uploadSettleBufferMs,
         minNetworkObserveMs,
         fallbackInterChannelDelayMs,
-        preferZeroClickUpload: !autoSubmit,
+        preferZeroClickUpload: !autoSubmit || (osInteractionEnabled && platform === 'darwin' && Boolean(viewportOrigin)),
         osPasteEnabled,
         platform,
         allowedOsPasteApps,
@@ -2603,6 +3055,8 @@ export async function sendToGemini(page, payload, deps) {
         osPasteFileDetectMs,
         osPasteImageDetectMs,
         osPastePollMs,
+        alreadyFocusedViaOs: composerFocusedViaOs && !toolMutated,
+        initialClickDiagnostics: initialComposerClick,
       }
     );
 
@@ -2619,6 +3073,9 @@ export async function sendToGemini(page, payload, deps) {
           const insertRes = await insertTextIntoInput(page, inputFound.locator, promptText, {
             preSendPauseMs: 0,
             writeClipboardText: clipboardWriter,
+            osContext,
+            focusAfterClickMs: osPasteFocusSettleMs,
+            composerAlreadyFocused: (composerFocusedViaOs && !toolMutated) || String(uploadResult.channel || '').startsWith('os_paste'),
           });
           textInsertMethod = insertRes?.method || '';
           if (networkMonitor) networkMonitor.markPhase('textInsertedAt', { textInsertMethod });
@@ -2651,6 +3108,7 @@ export async function sendToGemini(page, payload, deps) {
         networkMonitor,
         postEnabledSettleMs: uploadResult.count > 0 ? Math.min(250, uploadSettleBufferMs) : 0,
         inputLocator: inputFound.locator,
+        osContext,
       });
       if (networkMonitor) networkMonitor.markPhase('sendCompletedAt', { sentVia: sendInfo.sentVia });
     } else if (promptText.trim().length > 0) {

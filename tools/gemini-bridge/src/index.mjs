@@ -39,7 +39,7 @@ import { tileWindows } from './window-tiler.mjs';
 import { readClipboardSnapshot, triggerOsPasteShortcut } from './clipboard-helper.mjs';
 import { formatTurnsForPrompt, listRecentTurnCandidates, readRecentTurns } from './transcript-parser.mjs';
 import { ensureHudOnPage, isHudMounted, loadHudBundle, pushProgress, pushStateUpdate } from './hud-injector.mjs';
-import { sendToGemini } from './gemini-sender.mjs';
+import { navigateToNewGeminiChat, sendToGemini } from './gemini-sender.mjs';
 import { harvestLatestResponse } from './gemini-harvester.mjs';
 import { deliverHandoff } from './antigravity-injector.mjs';
 import { listSmartWorkspaceFiles } from './workspace-bundler.mjs';
@@ -563,9 +563,20 @@ export async function startBridge(options = {}) {
         if (page) pagePinnedSessions.set(page, resolved.conversationId);
       }
       if (page) manualNewChatPages.add(page);
-      await page.goto(config.modeB.appUrl, {
-        waitUntil: 'domcontentloaded',
-        timeout: config.sender?.navigationTimeoutMs ?? 20000,
+      const rawOrigin = data?.viewportOrigin;
+      const viewportOrigin = rawOrigin && Number.isFinite(Number(rawOrigin.x)) && Number.isFinite(Number(rawOrigin.y))
+        ? { x: Number(rawOrigin.x), y: Number(rawOrigin.y) }
+        : null;
+      const osContext = {
+        osInteractionEnabled: config.sender?.osPaste === true,
+        platform: process.platform,
+        allowedApps: resolveAllowedOsPasteApps(),
+        viewportOrigin,
+      };
+      await navigateToNewGeminiChat(page, selectors, {
+        appUrl: config.modeB.appUrl,
+        navTimeoutMs: config.sender?.navigationTimeoutMs ?? 20000,
+        osContext,
       });
       const state = getInitialState(page);
       await broadcastState(true);
@@ -797,7 +808,10 @@ export async function startBridge(options = {}) {
       try {
         const harvested = await harvestLatestResponse(
           page,
-          { summarizeFirst: Boolean(data?.summarizeFirst) },
+          {
+            summarizeFirst: Boolean(data?.summarizeFirst),
+            viewportOrigin: data?.viewportOrigin || null,
+          },
           {
             workspaceRoot: targetWsRoot,
             config,
@@ -805,6 +819,7 @@ export async function startBridge(options = {}) {
             promptsConfig,
             activeSession: resolved,
             syncGlobal: true,
+            allowedOsPasteApps: resolveAllowedOsPasteApps(),
             onStateChanged: () => {
               broadcastState().catch(() => {});
             },

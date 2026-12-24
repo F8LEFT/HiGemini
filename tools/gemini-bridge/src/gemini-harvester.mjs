@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { createRequire } from 'node:module';
 import TurndownService from 'turndown';
-import { sendToGemini } from './gemini-sender.mjs';
+import { clickLocatorOsFirst, sendToGemini } from './gemini-sender.mjs';
 import { buildHandoffIndexHeader, prependOrReplaceHandoffIndex } from './handoff-indexer.mjs';
 
 const require = createRequire(import.meta.url);
@@ -571,7 +571,8 @@ export function inferCanvasExtension({ title = '', langId = '', isCode = false, 
   return 'md';
 }
 
-export async function extractCanvasFromDom(page, selectors) {
+export async function extractCanvasFromDom(page, selectors, options = {}) {
+  const osContext = options?.osContext || null;
   const modelSels = selectors.gemini?.modelResponse || ['model-response'];
   const panelSels = selectors.gemini?.canvasPanel || [];
   const drSels = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
@@ -798,7 +799,11 @@ export async function extractCanvasFromDom(page, selectors) {
     if (codeTab) {
       const previewTab = await firstVisibleTab(panelLoc, previewTabSels);
       try {
-        await codeTab.click({ timeout: 2500 }).catch(() => codeTab.evaluate((el) => el.click()));
+        await clickLocatorOsFirst(codeTab, osContext, {
+          cdpTimeoutMs: 2500,
+          allowDomClickFallback: true,
+          scrollIntoViewIfNeeded: true,
+        });
         const deadline = Date.now() + 3000;
         while (Date.now() < deadline) {
           await new Promise((r) => setTimeout(r, 150));
@@ -814,7 +819,11 @@ export async function extractCanvasFromDom(page, selectors) {
         // Ignore transient tab toggle errors
       } finally {
         if (previewTab) {
-          await previewTab.click({ timeout: 2000 }).catch(() => previewTab.evaluate((el) => el.click())).catch(() => {});
+          await clickLocatorOsFirst(previewTab, osContext, {
+            cdpTimeoutMs: 2000,
+            allowDomClickFallback: true,
+            scrollIntoViewIfNeeded: true,
+          }).catch(() => {});
         }
       }
     }
@@ -910,6 +919,7 @@ export function writeHarvestArtifacts(specsDir, markdown, assets = [], now = new
 export async function ensureDeepResearchPanelReady(page, selectors, options = {}) {
   const timeoutMs = Number.isFinite(options.timeoutMs) ? Math.max(200, options.timeoutMs) : 5000;
   const pollMs = Number.isFinite(options.pollMs) ? Math.max(20, options.pollMs) : 150;
+  const osContext = options?.osContext || null;
   const modelSels = selectors.gemini?.modelResponse || ['model-response'];
   const contentSels = selectors.gemini?.responseContent || ['.markdown'];
   const drSels = selectors.gemini?.deepResearchPanel || ['deep-research-immersive-panel'];
@@ -1013,7 +1023,11 @@ export async function ensureDeepResearchPanelReady(page, selectors, options = {}
     throw new Error('未找到 Deep Research 报告的 Open 按钮，请手动点开报告后重试');
   }
 
-  await openBtn.click({ timeout: 2500 }).catch(() => openBtn.evaluate((el) => el.click()));
+  await clickLocatorOsFirst(openBtn, osContext, {
+    cdpTimeoutMs: 2500,
+    allowDomClickFallback: true,
+    scrollIntoViewIfNeeded: true,
+  });
 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -1037,6 +1051,29 @@ export async function harvestLatestResponse(page, options, deps) {
     if (typeof onProgress === 'function') onProgress(msg);
   };
   const summarizeFirst = Boolean(options?.summarizeFirst);
+  const rawViewportOrigin = options?.viewportOrigin;
+  const viewportOrigin = rawViewportOrigin
+    && Number.isFinite(Number(rawViewportOrigin.x))
+    && Number.isFinite(Number(rawViewportOrigin.y))
+    ? { x: Number(rawViewportOrigin.x), y: Number(rawViewportOrigin.y) }
+    : null;
+  const osInteractionEnabled = Boolean(config?.sender?.osPaste === true);
+  const platform = deps.platform || process.platform;
+  const allowedOsPasteApps = Array.isArray(deps.allowedOsPasteApps) && deps.allowedOsPasteApps.length > 0
+    ? deps.allowedOsPasteApps
+    : (Array.isArray(config?.tiling?.antigravityProcessNames) && config.tiling.antigravityProcessNames.length > 0
+        ? config.tiling.antigravityProcessNames
+        : ['Antigravity']);
+  const osContext = {
+    osInteractionEnabled,
+    platform,
+    allowedApps: allowedOsPasteApps,
+    viewportOrigin,
+    ...(typeof deps.triggerOsClickAt === 'function' ? { triggerOsClickAtFn: deps.triggerOsClickAt } : {}),
+    ...(typeof deps.triggerOsMoveTo === 'function' ? { triggerOsMoveToFn: deps.triggerOsMoveTo } : {}),
+    ...(typeof deps.triggerOsKeyCode === 'function' ? { triggerOsKeyCodeFn: deps.triggerOsKeyCode } : {}),
+    ...(typeof deps.triggerOsPasteShortcut === 'function' ? { triggerOsPasteShortcutFn: deps.triggerOsPasteShortcut } : {}),
+  };
   const specsDir = path.join(workspaceRoot, '.antigravity', 'specs');
 
   let minResponseCount = 1;
@@ -1046,7 +1083,7 @@ export async function harvestLatestResponse(page, options, deps) {
     minResponseCount = beforeSnap.count + 1;
     await sendToGemini(
       page,
-      { images: [] },
+      { images: [], ...(viewportOrigin ? { viewportOrigin } : {}) },
       {
         workspaceRoot,
         config,
@@ -1058,6 +1095,13 @@ export async function harvestLatestResponse(page, options, deps) {
         skipSessionRouting: true,
         autoSubmit: true,
         syncGlobal: Boolean(deps.syncGlobal),
+        allowedOsPasteApps,
+        platform,
+        ...(typeof deps.writeClipboardText === 'function' ? { writeClipboardText: deps.writeClipboardText } : {}),
+        ...(typeof deps.triggerOsClickAt === 'function' ? { triggerOsClickAt: deps.triggerOsClickAt } : {}),
+        ...(typeof deps.triggerOsMoveTo === 'function' ? { triggerOsMoveTo: deps.triggerOsMoveTo } : {}),
+        ...(typeof deps.triggerOsKeyCode === 'function' ? { triggerOsKeyCode: deps.triggerOsKeyCode } : {}),
+        ...(typeof deps.triggerOsPasteShortcut === 'function' ? { triggerOsPasteShortcut: deps.triggerOsPasteShortcut } : {}),
       }
     );
   }
@@ -1066,7 +1110,7 @@ export async function harvestLatestResponse(page, options, deps) {
   await waitForStreamSettled(page, selectors, config.harvester, { minResponseCount });
 
   emitProgress('📖 正在检测报告视图...');
-  await ensureDeepResearchPanelReady(page, selectors);
+  await ensureDeepResearchPanelReady(page, selectors, { osContext });
 
   emitProgress('📦 正在无损提取原图、Canvas 与规范...');
   const minDim = config.harvester?.minImageDimensionPx ?? 64;
@@ -1077,7 +1121,7 @@ export async function harvestLatestResponse(page, options, deps) {
 
   const rawCanvas = extracted.source === 'deep_research_panel'
     ? null
-    : await extractCanvasFromDom(page, selectors);
+    : await extractCanvasFromDom(page, selectors, { osContext });
   const canvasArtifact = rawCanvas
     ? {
         title: rawCanvas.title,

@@ -464,6 +464,294 @@ export async function triggerOsClickAt(options = {}) {
 }
 
 /**
+ * Moves the macOS cursor smoothly to Quartz screen coordinates via JXA CoreGraphics
+ * CGEvent (mouse moved only — NO down/up click), guarded by Accessibility status,
+ * frontmost app allowlist, and active window bounds.
+ */
+export async function triggerOsMoveTo(options = {}) {
+  const {
+    x,
+    y,
+    allowedApps = ['Antigravity'],
+    platform = process.platform,
+    execFile = execFileAsync,
+    timeoutMs = 3000,
+  } = options;
+
+  if (platform !== 'darwin') {
+    return {
+      ok: false,
+      reason: 'unsupported_platform',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    };
+  }
+
+  const numX = Number(x);
+  const numY = Number(y);
+  if (!Number.isFinite(numX) || !Number.isFinite(numY)) {
+    return {
+      ok: false,
+      reason: 'invalid_coordinates',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    };
+  }
+
+  const sanitized = Array.isArray(allowedApps)
+    ? allowedApps.map((name) => String(name || '').trim()).filter(Boolean)
+    : [];
+  const apps = sanitized.length > 0 ? sanitized : ['Antigravity'];
+  const targetX = Math.round(numX);
+  const targetY = Math.round(numY);
+
+  const jxa = [
+    'function run(argv) {',
+    '  ObjC.import("CoreGraphics");',
+    '  const tx = Number(argv[0]);',
+    '  const ty = Number(argv[1]);',
+    '  const allowed = argv.slice(2).map(s => String(s || "").toLowerCase()).filter(Boolean);',
+    '  const se = Application("System Events");',
+    '  if (!se.uiElementsEnabled()) return "ACCESSIBILITY_DENIED";',
+    '  const frontProcs = se.applicationProcesses.whose({ frontmost: true })();',
+    '  if (!frontProcs || frontProcs.length === 0) return "NOT_FRONTMOST:";',
+    '  const proc = frontProcs[0];',
+    '  const frontApp = String(proc.name() || "");',
+    '  const lowerFront = frontApp.toLowerCase();',
+    '  const matched = allowed.some(name => lowerFront.includes(name));',
+    '  if (!matched) return "NOT_FRONTMOST:" + frontApp;',
+    '  let wins = [];',
+    '  try { wins = proc.windows(); } catch (e) { wins = []; }',
+    '  if (wins && wins.length > 0) {',
+    '    let inside = false;',
+    '    for (let i = 0; i < wins.length; i += 1) {',
+    '      try {',
+    '        const p = wins[i].position();',
+    '        const s = wins[i].size();',
+    '        if (tx >= p[0] && tx <= p[0] + s[0] && ty >= p[1] && ty <= p[1] + s[1]) {',
+    '          inside = true;',
+    '          break;',
+    '        }',
+    '      } catch (e) {}',
+    '    }',
+    '    if (!inside) return "OUT_OF_BOUNDS:" + frontApp;',
+    '  }',
+    '  const curEv = $.CGEventCreate(null);',
+    '  const cur = $.CGEventGetLocation(curEv);',
+    '  const cx = Number(cur.x);',
+    '  const cy = Number(cur.y);',
+    '  if (Math.hypot(tx - cx, ty - cy) > 4) {',
+    '    const steps = 4;',
+    '    for (let i = 1; i <= steps; i += 1) {',
+    '      const pt = { x: cx + (tx - cx) * (i / steps), y: cy + (ty - cy) * (i / steps) };',
+    '      const moveEv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, pt, $.kCGMouseButtonLeft);',
+    '      $.CGEventPost($.kCGHIDEventTap, moveEv);',
+    '      delay(0.012);',
+    '    }',
+    '  }',
+    '  const finalEv = $.CGEventCreateMouseEvent(null, $.kCGEventMouseMoved, { x: tx, y: ty }, $.kCGMouseButtonLeft);',
+    '  $.CGEventPost($.kCGHIDEventTap, finalEv);',
+    '  return "OK:" + frontApp;',
+    '}',
+  ].join('\n');
+
+  try {
+    const { stdout } = await execFile('osascript', ['-l', 'JavaScript', '-e', jxa, String(targetX), String(targetY), ...apps], {
+      timeout: timeoutMs,
+    });
+    const out = String(stdout || '').trim();
+    if (out.startsWith('OK:')) {
+      return {
+        ok: true,
+        reason: 'moved',
+        frontmostApp: out.slice(3),
+        method: 'os_cgevent_move',
+        needsAccessibilityPermission: false,
+      };
+    }
+    if (out.startsWith('NOT_FRONTMOST:')) {
+      return {
+        ok: false,
+        reason: 'not_frontmost',
+        frontmostApp: out.slice(14),
+        needsAccessibilityPermission: false,
+      };
+    }
+    if (out.startsWith('OUT_OF_BOUNDS:')) {
+      return {
+        ok: false,
+        reason: 'out_of_bounds',
+        frontmostApp: out.slice(14),
+        needsAccessibilityPermission: false,
+      };
+    }
+    if (out === 'ACCESSIBILITY_DENIED') {
+      return {
+        ok: false,
+        reason: 'accessibility_denied',
+        frontmostApp: '',
+        needsAccessibilityPermission: true,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'osascript_unexpected',
+      frontmostApp: '',
+      output: out,
+      needsAccessibilityPermission: false,
+    };
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || err);
+    if (isMacAccessibilityDeniedError(msg)) {
+      return {
+        ok: false,
+        reason: 'accessibility_denied',
+        frontmostApp: '',
+        needsAccessibilityPermission: true,
+        error: msg.trim(),
+      };
+    }
+    return {
+      ok: false,
+      reason: 'osascript_failed',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+      error: msg.trim(),
+    };
+  }
+}
+
+const MAC_KEY_MODIFIER_MAP = {
+  command: 'command down',
+  shift: 'shift down',
+  option: 'option down',
+  control: 'control down',
+};
+
+/**
+ * Triggers a genuine OS-level macOS key code event via System Events,
+ * strictly guarded so keystrokes only fire when an allowed app is frontmost.
+ */
+export async function triggerOsKeyCode(options = {}) {
+  const {
+    keyCode,
+    modifiers = [],
+    allowedApps = ['Antigravity'],
+    platform = process.platform,
+    execFile = execFileAsync,
+    timeoutMs = 3000,
+  } = options;
+
+  if (platform !== 'darwin') {
+    return {
+      ok: false,
+      reason: 'unsupported_platform',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    };
+  }
+
+  const codeNum = Number(keyCode);
+  if (!Number.isInteger(codeNum) || codeNum < 0 || codeNum > 127) {
+    return {
+      ok: false,
+      reason: 'invalid_key_code',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+    };
+  }
+
+  const modTokens = [];
+  if (Array.isArray(modifiers)) {
+    for (const raw of modifiers) {
+      const token = MAC_KEY_MODIFIER_MAP[String(raw || '').trim().toLowerCase()];
+      if (token && !modTokens.includes(token)) {
+        modTokens.push(token);
+      }
+    }
+  }
+
+  const sanitized = Array.isArray(allowedApps)
+    ? allowedApps.map((name) => String(name || '').trim()).filter(Boolean)
+    : [];
+  const apps = sanitized.length > 0 ? sanitized : ['Antigravity'];
+
+  const keyStmt = modTokens.length > 0
+    ? `    key code ${codeNum} using {${modTokens.join(', ')}}`
+    : `    key code ${codeNum}`;
+
+  const appleScript = [
+    'on run argv',
+    '  tell application "System Events"',
+    '    set frontApp to name of first application process whose frontmost is true',
+    '    set matched to false',
+    '    repeat with allowedName in argv',
+    '      if frontApp contains (contents of allowedName) then',
+    '        set matched to true',
+    '        exit repeat',
+    '      end if',
+    '    end repeat',
+    '    if not matched then',
+    '      return "NOT_FRONTMOST:" & frontApp',
+    '    end if',
+    keyStmt,
+    '    return "OK:" & frontApp',
+    '  end tell',
+    'end run',
+  ].join('\n');
+
+  try {
+    const { stdout } = await execFile('osascript', ['-e', appleScript, ...apps], {
+      timeout: timeoutMs,
+    });
+    const out = String(stdout || '').trim();
+    if (out.startsWith('OK:')) {
+      return {
+        ok: true,
+        reason: 'key_sent',
+        frontmostApp: out.slice(3),
+        method: 'os_key_code',
+        keyCode: codeNum,
+        needsAccessibilityPermission: false,
+      };
+    }
+    if (out.startsWith('NOT_FRONTMOST:')) {
+      return {
+        ok: false,
+        reason: 'not_frontmost',
+        frontmostApp: out.slice(14),
+        needsAccessibilityPermission: false,
+      };
+    }
+    return {
+      ok: false,
+      reason: 'osascript_unexpected',
+      frontmostApp: '',
+      output: out,
+      needsAccessibilityPermission: false,
+    };
+  } catch (err) {
+    const msg = String(err?.stderr || err?.message || err);
+    if (isMacAccessibilityDeniedError(msg)) {
+      return {
+        ok: false,
+        reason: 'accessibility_denied',
+        frontmostApp: '',
+        needsAccessibilityPermission: true,
+        error: msg.trim(),
+      };
+    }
+    return {
+      ok: false,
+      reason: 'osascript_failed',
+      frontmostApp: '',
+      needsAccessibilityPermission: false,
+      error: msg.trim(),
+    };
+  }
+}
+
+/**
  * Triggers a genuine OS-level macOS Cmd+V paste shortcut via System Events,
  * strictly guarded so keystrokes only fire when an allowed app is frontmost.
  * When `clickPoint` is provided, performs a guarded OS CGEvent click first.

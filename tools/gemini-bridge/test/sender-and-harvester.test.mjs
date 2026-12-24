@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, prependPartnerSkillMention, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
+import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, navigateToNewGeminiChat, prependPartnerSkillMention, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
 import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
@@ -3374,5 +3374,812 @@ test('resolveSafeWorkspaceAttachments allows valid single-session brain:// artif
     );
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('P0-A: sendToGemini autoSubmit uses OS paste and OS click/Enter when viewportOrigin is available on darwin', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-os-autosubmit-'));
+
+  try {
+    // Subcase 1: OS paste + OS send-button click (zero CDP click/keyboard/Input.insertText)
+    let inputValue = '';
+    let cdpClicks = 0;
+    let cdpKeys = 0;
+    let cdpInsertText = 0;
+    const osEvents = [];
+
+    const makePage = (showSendBtn = true) => ({
+      url: () => 'https://gemini.google.com/app/abc123def456',
+      isClosed: () => false,
+      on() {},
+      off() {},
+      async goto() {},
+      async evaluate() { return { supported: true, responseCount: 1, textLength: 0, snippet: '', stopBtnVisible: false }; },
+      context: () => ({
+        newCDPSession: async () => ({
+          async send(method) {
+            if (method === 'Input.insertText') cdpInsertText += 1;
+          },
+          async detach() {},
+        }),
+      }),
+      keyboard: {
+        async press(k) {
+          cdpKeys += 1;
+          osEvents.push(`cdp_key:${k}`);
+          if (k === 'Meta+v' || k === 'Control+v') inputValue = 'Fallback';
+        },
+        async insertText() { cdpInsertText += 1; },
+      },
+      locator(sel) {
+        const isInput = sel.includes('contenteditable') || sel.includes('textarea');
+        const isSend = sel.includes('send-button') || sel.includes('Send') || sel.includes('发送');
+        return {
+          first() { return this; },
+          nth() { return this; },
+          async count() {
+            if (isInput) return 1;
+            if (isSend) return showSendBtn ? 1 : 0;
+            return 0;
+          },
+          async isVisible() {
+            if (isInput) return true;
+            if (isSend) return showSendBtn;
+            return false;
+          },
+          async click() {
+            cdpClicks += 1;
+          },
+          async evaluate(fn) {
+            const fakeEl = {
+              disabled: false,
+              innerText: inputValue,
+              textContent: inputValue,
+              value: inputValue,
+              getAttribute: () => 'false',
+              getBoundingClientRect: () => isInput
+                ? { left: 100, top: 600, right: 500, bottom: 680, width: 400, height: 80 }
+                : { left: 460, top: 620, right: 496, bottom: 656, width: 36, height: 36 },
+            };
+            return fn(fakeEl);
+          },
+        };
+      },
+    });
+
+    const resClick = await sendToGemini(
+      makePage(true),
+      { images: [], userInput: 'Summarize please', viewportOrigin: { x: 800, y: 80 } },
+      {
+        workspaceRoot: tmpWs,
+        config: {
+          modeB: { appUrl: 'https://gemini.google.com/app' },
+          sender: { osPaste: true, autoSubmit: true, preSendPauseMs: 0, preWarmDetectWindowMs: 0, osPasteFocusSettleMs: 0 },
+          tiling: { antigravityProcessNames: ['Antigravity'] },
+        },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        autoSubmit: true,
+        platform: 'darwin',
+        writeClipboardText: async (text) => {
+          osEvents.push(`copy:${text.length}`);
+          return true;
+        },
+        triggerOsPasteShortcut: async (opts) => {
+          osEvents.push(`os_paste:${opts.clickPoint.x},${opts.clickPoint.y}`);
+          inputValue = 'Summarize please';
+          return { ok: true, frontmostApp: 'Antigravity' };
+        },
+        triggerOsClickAt: async (opts) => {
+          osEvents.push(`os_click:${opts.x},${opts.y}`);
+          return { ok: true, frontmostApp: 'Antigravity' };
+        },
+      }
+    );
+
+    assert.equal(cdpClicks, 0, 'Must not perform CDP click when OS paste & OS click succeed');
+    assert.equal(cdpKeys, 0, 'Must not perform CDP keystroke when OS paste & OS click succeed');
+    assert.equal(cdpInsertText, 0, 'Must not call Input.insertText when OS paste succeeds');
+    assert.ok(osEvents.some((e) => e.startsWith('os_paste:')));
+    assert.ok(osEvents.some((e) => e.startsWith('os_click:')));
+    assert.equal(resClick.textInsertMethod, 'os_clipboard_paste');
+    assert.match(resClick.sentVia, /^os_click:/);
+
+    // Subcase 2: send button missing -> Enter fallback uses OS key code 36
+    inputValue = '';
+    cdpClicks = 0;
+    cdpKeys = 0;
+    const keyEvents = [];
+    const resEnter = await sendToGemini(
+      makePage(false),
+      { images: [], userInput: 'Hello', viewportOrigin: { x: 800, y: 80 } },
+      {
+        workspaceRoot: tmpWs,
+        config: {
+          modeB: { appUrl: 'https://gemini.google.com/app' },
+          sender: { osPaste: true, autoSubmit: true, preSendPauseMs: 0, preWarmDetectWindowMs: 0, osPasteFocusSettleMs: 0 },
+          tiling: { antigravityProcessNames: ['Antigravity'] },
+        },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        autoSubmit: true,
+        platform: 'darwin',
+        writeClipboardText: async () => true,
+        triggerOsPasteShortcut: async () => { inputValue = 'Hello'; return { ok: true }; },
+        triggerOsClickAt: async () => ({ ok: true }),
+        triggerOsKeyCode: async (opts) => { keyEvents.push(opts.keyCode); return { ok: true }; },
+      }
+    );
+    assert.equal(cdpClicks, 0);
+    assert.equal(cdpKeys, 0);
+    assert.deepEqual(keyEvents, [36]);
+    assert.equal(resEnter.sentVia, 'os_enter');
+
+    // Subcase 3: OS guard rejects with not_frontmost -> cleanly falls back to CDP
+    inputValue = '';
+    cdpClicks = 0;
+    cdpKeys = 0;
+    const resFallback = await sendToGemini(
+      makePage(true),
+      { images: [], userInput: 'Fallback', viewportOrigin: { x: 800, y: 80 } },
+      {
+        workspaceRoot: tmpWs,
+        config: {
+          modeB: { appUrl: 'https://gemini.google.com/app' },
+          sender: { osPaste: true, autoSubmit: true, preSendPauseMs: 0, preWarmDetectWindowMs: 0, osPasteFocusSettleMs: 0 },
+          tiling: { antigravityProcessNames: ['Antigravity'] },
+        },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        autoSubmit: true,
+        platform: 'darwin',
+        writeClipboardText: async () => true,
+        triggerOsPasteShortcut: async () => ({ ok: false, reason: 'not_frontmost' }),
+        triggerOsClickAt: async () => ({ ok: false, reason: 'not_frontmost' }),
+      }
+    );
+    assert.ok(cdpClicks >= 1, 'Should fall back to CDP click when OS guard refuses');
+    assert.equal(resFallback.textInsertMethod, 'clipboard_paste');
+    assert.ok(!resFallback.sentVia.startsWith('os_click:'));
+  } finally {
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('P0-B: reconcileGeminiToolState and activateGeminiTool route all interactions via OS primitives with zero CDP actions', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  let chips = [{ label: 'Deep research', ariaLabel: 'close Deep research' }];
+  let focused = false;
+  let menuOpen = false;
+  let submenuOpen = false;
+  let cdpActions = 0;
+  const osCalls = [];
+
+  const rectMap = {
+    input: { left: 100, top: 600, right: 500, bottom: 680, width: 400, height: 80 },
+    chip: { left: 120, top: 560, right: 200, bottom: 588, width: 80, height: 28 },
+    tools: { left: 104, top: 690, right: 140, bottom: 726, width: 36, height: 36 },
+    more: { left: 110, top: 500, right: 250, bottom: 536, width: 140, height: 36 },
+    canvas: { left: 260, top: 500, right: 400, bottom: 536, width: 140, height: 36 },
+  };
+  const pointToAction = new Map();
+  const osContext = {
+    osInteractionEnabled: true,
+    platform: 'darwin',
+    allowedApps: ['Antigravity'],
+    viewportOrigin: { x: 1000, y: 50 },
+    triggerOsClickAtFn: async (opts) => {
+      osCalls.push(`click:${opts.x},${opts.y}`);
+      const fn = pointToAction.get(`${opts.x},${opts.y}`);
+      if (fn) fn();
+      return { ok: true };
+    },
+    triggerOsMoveToFn: async (opts) => {
+      osCalls.push(`move:${opts.x},${opts.y}`);
+      if (menuOpen) submenuOpen = true;
+      return { ok: true };
+    },
+    triggerOsKeyCodeFn: async (opts) => {
+      osCalls.push(`key:${opts.keyCode}`);
+      menuOpen = false;
+      submenuOpen = false;
+      return { ok: true };
+    },
+  };
+
+  pointToAction.set('1240,690', () => { focused = true; }); // composer anchor of input
+  pointToAction.set('1160,624', () => { chips = []; }); // center of chip
+  pointToAction.set('1122,758', () => { menuOpen = true; }); // center of tools
+  pointToAction.set('1330,568', () => { chips.push({ label: 'Canvas', ariaLabel: 'close Canvas' }); menuOpen = false; submenuOpen = false; });
+
+  const inputLocator = {
+    async click() { cdpActions += 1; },
+    async evaluate(fn) {
+      return fn({
+        getBoundingClientRect: () => rectMap.input,
+        focus: () => { focused = true; },
+      });
+    },
+  };
+
+  const page = {
+    locator(sel) {
+      if (/toolbox-drawer/.test(sel)) {
+        return {
+          async count() { return focused ? chips.length : 0; },
+          nth(i) {
+            return {
+              async isVisible() { return focused && Boolean(chips[i]); },
+              async click() { cdpActions += 1; },
+              async evaluate(fn) {
+                const chip = chips[i];
+                if (!chip) return null;
+                return fn({
+                  disabled: false,
+                  getBoundingClientRect: () => rectMap.chip,
+                  getAttribute: (name) => (name === 'aria-label' ? chip.ariaLabel : 'false'),
+                  closest: () => ({ textContent: chip.label }),
+                  click: () => { cdpActions += 1; },
+                });
+              },
+            };
+          },
+          first() { return this.nth(0); },
+        };
+      }
+      const isTools = sel === "button[aria-label*='Upload & tools']";
+      const isMore = menuOpen && /More tools/.test(sel);
+      const isCanvas = submenuOpen && /Canvas/.test(sel) && sel.includes('menuitemcheckbox');
+      const visible = isTools || isMore || isCanvas;
+      const rect = isTools ? rectMap.tools : (isMore ? rectMap.more : rectMap.canvas);
+      return {
+        first() { return this; },
+        async count() { return visible ? 1 : 0; },
+        async isVisible() { return visible; },
+        async hover() { cdpActions += 1; },
+        async click() { cdpActions += 1; },
+        async evaluate(fn) {
+          return fn({
+            getBoundingClientRect: () => rect,
+            getAttribute: () => 'false',
+            click: () => { cdpActions += 1; },
+          });
+        },
+      };
+    },
+    keyboard: {
+      async press() { cdpActions += 1; },
+    },
+  };
+
+  const res = await reconcileGeminiToolState(page, inputLocator, 'canvas', selectors, {
+    focusSettleMs: 0,
+    menuOpenSettleMs: 0,
+    osContext,
+  });
+  assert.deepEqual(res, { toolActivated: true, reused: false, cleared: 1 });
+  assert.equal(cdpActions, 0, 'Must perform zero CDP clicks/hovers/keys when OS primitives succeed');
+  assert.ok(osCalls.includes('click:1240,690'), 'Should focus composer via OS click');
+  assert.ok(osCalls.includes('click:1160,624'), 'Should close stale chip via OS click');
+  assert.ok(osCalls.includes('click:1122,758'), 'Should open Upload & tools via OS click');
+  assert.ok(osCalls.some((c) => c.startsWith('move:')), 'Should hover More tools via OS move');
+  assert.ok(osCalls.includes('click:1330,568'), 'Should activate Canvas via OS click');
+
+  // Verify Escape dismissal routes via OS keyCode 53 when tool is unavailable
+  menuOpen = false;
+  submenuOpen = false;
+  const pageMiss = {
+    locator(sel) {
+      const isTools = sel === "button[aria-label*='Upload & tools']";
+      return {
+        first() { return this; },
+        async count() { return isTools ? 1 : 0; },
+        async isVisible() { return isTools; },
+        async click() { cdpActions += 1; },
+        async evaluate(fn) { return fn({ getBoundingClientRect: () => rectMap.tools, getAttribute: () => 'false' }); },
+      };
+    },
+    keyboard: { async press() { cdpActions += 1; } },
+  };
+  const missOk = await activateGeminiTool(pageMiss, 'canvas', selectors, { menuOpenSettleMs: 0, osContext });
+  assert.equal(missOk, false);
+  assert.equal(cdpActions, 0);
+  assert.ok(osCalls.includes('key:53'), 'Should dismiss open menu via OS Escape (keyCode 53)');
+});
+
+test('P1-A: interruptActiveGenerationIfNeeded clicks Stop button via OS click when osContext allows', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  let stopping = true;
+  let cdpClicks = 0;
+  const osClicks = [];
+
+  const page = {
+    locator: (sel) => ({
+      first() { return this; },
+      async count() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping ? 1 : 0;
+        if (sel.includes('contenteditable')) return 1;
+        return 0;
+      },
+      async isVisible() {
+        if (sel.includes('Stop') || sel.includes('停止') || sel.includes('stop')) return stopping;
+        if (sel.includes('contenteditable')) return true;
+        return false;
+      },
+      async click() { cdpClicks += 1; },
+      async evaluate(fn) {
+        return fn({ getBoundingClientRect: () => ({ left: 460, top: 620, right: 496, bottom: 656, width: 36, height: 36 }) });
+      },
+    }),
+  };
+
+  const res = await interruptActiveGenerationIfNeeded(page, selectors, {
+    timeoutMs: 1000,
+    settleBufferMs: 10,
+    pollIntervalMs: 20,
+    osContext: {
+      osInteractionEnabled: true,
+      platform: 'darwin',
+      allowedApps: ['Antigravity'],
+      viewportOrigin: { x: 800, y: 80 },
+      triggerOsClickAtFn: async (opts) => {
+        osClicks.push([opts.x, opts.y]);
+        setTimeout(() => { stopping = false; }, 20);
+        return { ok: true };
+      },
+    },
+  });
+
+  assert.deepEqual(res, { interrupted: true, alreadyIdle: false, settled: true, sawStopRpc: false, syncRpcFinished: false });
+  assert.equal(cdpClicks, 0);
+  assert.deepEqual(osClicks, [[1278, 718]]);
+});
+
+test('P1-B: navigateToNewGeminiChat matches capitalized New Chat selector, skips off-screen sidebar button, and falls back to goto', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  assert.ok(
+    selectors.gemini.newChatButton.some((s) => /New chat'\s*i\]/i.test(s)),
+    'selectors.json newChatButton must match "New Chat" case-insensitively'
+  );
+
+  // Case 1: 0th match is collapsed off-screen sidebar button; 1st match is visible top-right button
+  let currentUrl = 'https://gemini.google.com/app/d4952d1f6bade4da';
+  let gotoCount = 0;
+  let cdpClicks = 0;
+  const osClicks = [];
+  const candidates = [
+    { left: -280, top: 14, right: -244, bottom: 50, width: 36, height: 36 },
+    { left: 503, top: 14, right: 539, bottom: 50, width: 36, height: 36 },
+  ];
+
+  const prevWindow = globalThis.window;
+  globalThis.window = { innerWidth: 587, innerHeight: 782 };
+  try {
+    const page = {
+      url: () => currentUrl,
+      async goto(url) { gotoCount += 1; currentUrl = url; },
+      locator(sel) {
+        const isFirst = sel === "button[aria-label*='New chat' i]";
+        return {
+          async count() { return isFirst ? candidates.length : 0; },
+          nth(i) {
+            const r = candidates[i];
+            return {
+              async isVisible() { return true; },
+              async click() { cdpClicks += 1; },
+              async evaluate(fn) { return fn({ getBoundingClientRect: () => r }); },
+            };
+          },
+          first() { return this.nth(0); },
+        };
+      },
+    };
+
+    const res = await navigateToNewGeminiChat(page, selectors, {
+      appUrl: 'https://gemini.google.com/app',
+      buttonTimeoutMs: 100,
+      settleTimeoutMs: 300,
+      postClickSettleMs: 0,
+      pollIntervalMs: 20,
+      osContext: {
+        osInteractionEnabled: true,
+        platform: 'darwin',
+        allowedApps: ['Antigravity'],
+        viewportOrigin: { x: 800, y: 80 },
+        triggerOsClickAtFn: async (opts) => {
+          osClicks.push([opts.x, opts.y]);
+          setTimeout(() => { currentUrl = 'https://gemini.google.com/app'; }, 20);
+          return { ok: true };
+        },
+      },
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.method, 'os_cgevent_click');
+    assert.deepEqual(osClicks, [[1321, 112]]); // 800 + 503 + 18, 80 + 14 + 18
+    assert.equal(cdpClicks, 0);
+    assert.equal(gotoCount, 0);
+
+    // Case 2: URL does not clear chatId after click -> falls back to page.goto
+    currentUrl = 'https://gemini.google.com/app/d4952d1f6bade4da';
+    const resFallback = await navigateToNewGeminiChat(page, selectors, {
+      appUrl: 'https://gemini.google.com/app',
+      buttonTimeoutMs: 100,
+      settleTimeoutMs: 60,
+      postClickSettleMs: 0,
+      pollIntervalMs: 20,
+      osContext: {
+        osInteractionEnabled: true,
+        platform: 'darwin',
+        allowedApps: ['Antigravity'],
+        viewportOrigin: { x: 800, y: 80 },
+        triggerOsClickAtFn: async () => ({ ok: true }),
+      },
+    });
+    assert.equal(resFallback.method, 'page_goto');
+    assert.equal(gotoCount, 1);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
+test('P2: extractCanvasFromDom and ensureDeepResearchPanelReady click tabs and Open button via OS click', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+
+  // Subcase 1: Canvas Code/Preview tabs
+  let modelsLoaded = false;
+  let canvasCdpClicks = 0;
+  const canvasOsClicks = [];
+  const canvasPage = {
+    async evaluate(_fn, arg) {
+      if (arg?.mSels && modelsLoaded) {
+        return {
+          data: { title: 'Demo.html', language: 'html', rawText: '<h1>Hi</h1>', rawHtml: '', isCode: true },
+          panelFound: true,
+          panelSelector: 'inline-preview',
+          panelInLastResponse: true,
+          modelSelector: 'model-response',
+        };
+      }
+      return {
+        data: null,
+        panelFound: true,
+        panelSelector: 'inline-preview',
+        panelInLastResponse: true,
+        modelSelector: 'model-response',
+      };
+    },
+    locator() {
+      const makeNode = (subSel = '') => {
+        const isCode = /Code|代码/.test(subSel);
+        const isPreview = /Preview|预览/.test(subSel);
+        const rect = isCode
+          ? { left: 200, top: 120, right: 280, bottom: 152, width: 80, height: 32 }
+          : { left: 290, top: 120, right: 370, bottom: 152, width: 80, height: 32 };
+        return {
+          last() { return this; },
+          first() { return this; },
+          locator(childSel) { return makeNode(childSel); },
+          async count() { return (isCode || isPreview) ? 1 : 0; },
+          async isVisible() { return isCode || isPreview; },
+          async click() { canvasCdpClicks += 1; },
+          async evaluate(fn) { return fn({ getBoundingClientRect: () => rect }); },
+        };
+      };
+      return makeNode();
+    },
+  };
+
+  const canvasRes = await extractCanvasFromDom(canvasPage, selectors, {
+    osContext: {
+      osInteractionEnabled: true,
+      platform: 'darwin',
+      allowedApps: ['Antigravity'],
+      viewportOrigin: { x: 800, y: 80 },
+      triggerOsClickAtFn: async (opts) => {
+        canvasOsClicks.push([opts.x, opts.y]);
+        if (opts.x === 1040) modelsLoaded = true;
+        return { ok: true };
+      },
+    },
+  });
+  assert.ok(canvasRes && canvasRes.title === 'Demo.html');
+  assert.equal(canvasCdpClicks, 0);
+  assert.deepEqual(canvasOsClicks, [[1040, 216], [1130, 216]]);
+
+  // Subcase 2: Deep Research Open button
+  let panelOpen = false;
+  let drCdpClicks = 0;
+  const drOsClicks = [];
+  const drPage = {
+    async evaluate() {
+      return panelOpen
+        ? { state: 'panel_open', hasContent: true, modelSelector: 'model-response' }
+        : { state: 'card_completed', hasContent: false, modelSelector: 'model-response' };
+    },
+    locator() {
+      return {
+        last() { return this; },
+        locator() {
+          return {
+            first() { return this; },
+            async count() { return 1; },
+            async isVisible() { return true; },
+            async click() { drCdpClicks += 1; },
+            async evaluate(fn) {
+              return fn({ getBoundingClientRect: () => ({ left: 160, top: 400, right: 260, bottom: 440, width: 100, height: 40 }) });
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const drRes = await ensureDeepResearchPanelReady(drPage, selectors, {
+    timeoutMs: 300,
+    pollMs: 10,
+    osContext: {
+      osInteractionEnabled: true,
+      platform: 'darwin',
+      allowedApps: ['Antigravity'],
+      viewportOrigin: { x: 800, y: 80 },
+      triggerOsClickAtFn: async (opts) => {
+        drOsClicks.push([opts.x, opts.y]);
+        panelOpen = true;
+        return { ok: true };
+      },
+    },
+  });
+  assert.deepEqual(drRes, { status: 'opened' });
+  assert.equal(drCdpClicks, 0);
+  assert.deepEqual(drOsClicks, [[1010, 500]]);
+});
+
+test('sendToGemini focuses collapsed composer via OS click first so plain send clears sticky Deep Research chip and re-focuses before paste', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-dr-clear-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-dr-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  const prevDoc = globalThis.document;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    let chips = [{ label: 'Deep research', ariaLabel: 'close Deep research' }];
+    let focused = false;
+    let previewCount = 0;
+    let cdpClicks = 0;
+    const callOrder = [];
+    let clipboardText = '';
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/X1sAAAAASUVORK5CYII=';
+
+    const fakeInputEl = {
+      focus: () => { focused = true; },
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 84, top: 718, width: 426, height: 24 }),
+    };
+    const chipRect = { left: 120, top: 680, right: 200, bottom: 708, width: 80, height: 28 };
+    globalThis.document = {
+      get activeElement() {
+        return focused ? fakeInputEl : null;
+      },
+    };
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/abc123def456',
+      isClosed: () => false,
+      on() {},
+      off() {},
+      async goto() {},
+      async evaluate() { return { previewCount, loadingCount: 0, errorCount: 0 }; },
+      keyboard: {
+        async press() { cdpClicks += 1; },
+        async insertText() { cdpClicks += 1; },
+      },
+      locator(sel) {
+        if (/toolbox-drawer/.test(sel)) {
+          return {
+            async count() { return focused ? chips.length : 0; },
+            nth(i) {
+              return {
+                async isVisible() { return focused && Boolean(chips[i]); },
+                async click() { cdpClicks += 1; },
+                async evaluate(fn) {
+                  const chip = chips[i];
+                  if (!chip) return null;
+                  return fn({
+                    disabled: false,
+                    getBoundingClientRect: () => chipRect,
+                    getAttribute: (name) => (name === 'aria-label' ? chip.ariaLabel : 'false'),
+                    closest: () => ({ textContent: chip.label }),
+                    click: () => { cdpClicks += 1; },
+                  });
+                },
+              };
+            },
+            first() { return this.nth(0); },
+          };
+        }
+        const isInput = sel.includes('contenteditable') || sel.includes('textarea');
+        const isPreview = sel.includes('uploader-file-preview');
+        return {
+          first() { return this; },
+          nth() { return this; },
+          async count() {
+            if (isInput) return 1;
+            if (isPreview) return previewCount;
+            return 0;
+          },
+          async isVisible() { return isInput; },
+          async click() { cdpClicks += 1; },
+          async evaluate(fn) { return fn(fakeInputEl); },
+        };
+      },
+    };
+
+    const res = await sendToGemini(
+      page,
+      {
+        intentModeId: 'none',
+        geminiTool: '',
+        userInput: '普通提问',
+        viewportOrigin: { x: 820, y: 70 },
+        attachments: [{ name: 'shot.png', mimeType: 'image/png', isImage: true, base64: pngBase64 }],
+      },
+      {
+        workspaceRoot: tmpWs,
+        config: {
+          modeB: { appUrl: 'https://gemini.google.com/app' },
+          sender: { osPaste: true, autoSubmit: false, osPasteFocusSettleMs: 10, osPasteFileDetectMs: 200, osPastePollMs: 20 },
+          tiling: { antigravityProcessNames: ['Antigravity'] },
+        },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        platform: 'darwin',
+        writeClipboardFilePaths: async () => true,
+        writeClipboardImageFile: async () => true,
+        writeClipboardText: async (text) => {
+          clipboardText = text;
+          return true;
+        },
+        triggerOsClickAt: async (opts) => {
+          if (opts.x === 1053 && opts.y === 800) {
+            callOrder.push('os_click:composer');
+            focused = true;
+            return { ok: true, reason: 'clicked', frontmostApp: 'Antigravity' };
+          }
+          if (opts.x === 980 && opts.y === 764) {
+            callOrder.push('os_click:chip');
+            chips = [];
+            focused = false; // simulate tool chip close stealing focus from .ql-editor
+            return { ok: true, reason: 'clicked', frontmostApp: 'Antigravity' };
+          }
+          return { ok: false, reason: 'unexpected_coords' };
+        },
+        triggerOsPasteShortcut: async () => {
+          callOrder.push('os_paste');
+          previewCount = 1;
+          return { ok: true, reason: 'pasted', frontmostApp: 'Antigravity' };
+        },
+      }
+    );
+
+    assert.equal(res.ok, true);
+    assert.equal(chips.length, 0, 'Sticky Deep Research chip must be cleared on plain fill-only send');
+    assert.equal(cdpClicks, 0, 'Must perform zero CDP clicks/keys on .ql-editor or chip');
+    assert.deepEqual(callOrder, [
+      'os_click:composer',
+      'os_click:chip',
+      'os_click:composer',
+      'os_paste',
+    ]);
+    assert.equal(clipboardText, '普通提问');
+  } finally {
+    globalThis.document = prevDoc;
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});
+
+test('sendToGemini autoSubmit skips redundant mouse move before OS text paste when composer is already focused', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-no-refocus-'));
+  const prevDoc = globalThis.document;
+
+  try {
+    let inputValue = '';
+    const osClicks = [];
+    const pasteClickPoints = [];
+    const fakeInputEl = {
+      innerText: '',
+      textContent: '',
+      value: '',
+      contains: () => false,
+      getBoundingClientRect: () => ({ left: 100, top: 600, right: 500, bottom: 680, width: 400, height: 80 }),
+    };
+    globalThis.document = { activeElement: fakeInputEl };
+
+    const page = {
+      url: () => 'https://gemini.google.com/app/abc123def456',
+      isClosed: () => false,
+      on() {},
+      off() {},
+      async goto() {},
+      async evaluate() { return { supported: true, responseCount: 1, textLength: 0, snippet: '', stopBtnVisible: false }; },
+      keyboard: {
+        async press() { throw new Error('Unexpected CDP key press'); },
+        async insertText() { throw new Error('Unexpected CDP insertText'); },
+      },
+      locator(sel) {
+        const isInput = sel.includes('contenteditable') || sel.includes('textarea');
+        const isSend = sel.includes('send-button') || sel.includes('Send') || sel.includes('发送');
+        return {
+          first() { return this; },
+          nth() { return this; },
+          async count() { return (isInput || isSend) ? 1 : 0; },
+          async isVisible() { return isInput || isSend; },
+          async click() { throw new Error('Unexpected CDP click'); },
+          async evaluate(fn) {
+            if (isInput) {
+              fakeInputEl.innerText = inputValue;
+              fakeInputEl.textContent = inputValue;
+              fakeInputEl.value = inputValue;
+              return fn(fakeInputEl);
+            }
+            return fn({
+              disabled: false,
+              getAttribute: () => 'false',
+              getBoundingClientRect: () => ({ left: 460, top: 620, right: 496, bottom: 656, width: 36, height: 36 }),
+            });
+          },
+        };
+      },
+    };
+
+    const res = await sendToGemini(
+      page,
+      { images: [], userInput: 'Direct paste', viewportOrigin: { x: 800, y: 80 } },
+      {
+        workspaceRoot: tmpWs,
+        config: {
+          modeB: { appUrl: 'https://gemini.google.com/app' },
+          sender: { osPaste: true, autoSubmit: true, preSendPauseMs: 0, preWarmDetectWindowMs: 0, osPasteFocusSettleMs: 0 },
+          tiling: { antigravityProcessNames: ['Antigravity'] },
+        },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        autoSubmit: true,
+        platform: 'darwin',
+        writeClipboardText: async () => true,
+        triggerOsClickAt: async (opts) => {
+          osClicks.push([opts.x, opts.y]);
+          return { ok: true, frontmostApp: 'Antigravity' };
+        },
+        triggerOsPasteShortcut: async (opts) => {
+          pasteClickPoints.push(opts.clickPoint);
+          inputValue = 'Direct paste';
+          return { ok: true, frontmostApp: 'Antigravity' };
+        },
+      }
+    );
+
+    assert.equal(res.textInsertMethod, 'os_clipboard_paste');
+    assert.deepEqual(pasteClickPoints, [null], 'Must omit clickPoint before text paste when composer is already focused');
+    assert.equal(osClicks.length, 2, 'Expected 1 OS click on composer + 1 OS click on send button');
+    assert.deepEqual(osClicks[0], [1040, 720]); // composer anchor
+    assert.deepEqual(osClicks[1], [1278, 718]); // send button center
+  } finally {
+    globalThis.document = prevDoc;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
   }
 });

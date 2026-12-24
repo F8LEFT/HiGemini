@@ -27,9 +27,9 @@
       "button[data-test-id='stop-button']"
     ],
     "newChatButton": [
-      "a[href='/app'][aria-label*='New chat']",
-      "button[aria-label*='New chat']",
-      "a[aria-label*='New chat']",
+      "button[aria-label*='New chat' i]",
+      "a[href='/app'][aria-label*='New chat' i]",
+      "a[aria-label*='New chat' i]",
       "button[aria-label*='发起新对话']",
       "button[aria-label*='新对话']",
       "a[aria-label*='新对话']",
