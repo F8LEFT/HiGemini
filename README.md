@@ -6,7 +6,7 @@
     零 Agent 额度消耗 · 宿主零侵入 · 严格 1:1 多会话隔离 · 网页内嵌 Shadow DOM 悬浮 HUD · 原图无损收割回传
   </p>
   <p>
-    <img src="https://img.shields.io/badge/version-2.4.0-3b82f6?style=flat-square" alt="Version 2.4.0" />
+    <img src="https://img.shields.io/badge/version-2.5.0-3b82f6?style=flat-square" alt="Version 2.5.0" />
     <img src="https://img.shields.io/badge/node-%3E%3D20.0.0-16a34a?style=flat-square" alt="Node >= 20" />
     <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" />
     <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows%20%7C%20Linux-8b5cf6?style=flat-square" alt="Platform" />
