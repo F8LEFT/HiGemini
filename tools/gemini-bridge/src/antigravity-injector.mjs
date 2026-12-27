@@ -35,7 +35,11 @@ async function tryPrefillAntigravityInput(antigravityPage, selectors, command) {
   if (!inputFound) {
     return { injected: false, reason: 'selector_miss' };
   }
+
   try {
+    if (typeof antigravityPage.bringToFront === 'function') {
+      await antigravityPage.bringToFront().catch(() => {});
+    }
     await inputFound.locator.click();
     const cdp = await antigravityPage.context().newCDPSession(antigravityPage);
     try {
@@ -45,6 +49,12 @@ async function tryPrefillAntigravityInput(antigravityPage, selectors, command) {
     }
     await inputFound.locator.evaluate((el) => {
       el.dispatchEvent(new Event('input', { bubbles: true }));
+      if (typeof window !== 'undefined' && typeof window.focus === 'function') {
+        window.focus();
+      }
+      if (typeof el.focus === 'function') {
+        el.focus();
+      }
     }).catch(() => {});
     return { injected: true, selector: inputFound.selector };
   } catch (err) {
@@ -54,7 +64,7 @@ async function tryPrefillAntigravityInput(antigravityPage, selectors, command) {
 
 /**
  * Delivers harvested spec + asset references back to Antigravity.
- * - Mode A: pre-fills Antigravity left-pane input via CDP (never auto-submits); falls back to Mode B on miss.
+ * - Mode A: pre-fills Antigravity left-pane input via pure CDP bringToFront + click + Input.insertText + focus (never auto-submits); falls back to Mode B on miss.
  * - Mode B (and fallback): writes command to clipboard + triggers desktop notification.
  */
 export async function deliverHandoff(harvestResult, runtime, config, selectors, promptsConfig) {

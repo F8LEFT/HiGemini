@@ -6,7 +6,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activateGeminiTool, buildManifestGuidanceSuffix, buildPrompt, captureResponseProgressSnapshot, classifyGeminiNetworkUrl, classifyPostStopRpcUrl, classifyProcessSessionPreWarmRequest, createContextNotesFile, createProcessSessionPreWarmGate, createSendNetworkMonitor, deactivateActiveGeminiTools, extractGeminiChatId, interruptActiveGenerationIfNeeded, navigateToNewGeminiChat, prependPartnerSkillMention, reconcileGeminiToolState, resolveDirectiveMode, resolveSafeWorkspaceAttachments, sendToGemini, shouldOffloadContextAsFile } from '../src/gemini-sender.mjs';
 import { ensureDeepResearchPanelReady, extractCanvasFromDom, extractLastResponseFromDom, htmlToGfmMarkdown, inferCanvasExtension, writeHarvestArtifacts } from '../src/gemini-harvester.mjs';
-import { formatHandoffCommand } from '../src/antigravity-injector.mjs';
+import { deliverHandoff, formatHandoffCommand } from '../src/antigravity-injector.mjs';
 import {
   appendBridgeLog,
   clearSessionBinding,
@@ -4181,5 +4181,76 @@ test('sendToGemini autoSubmit skips redundant mouse move before OS text paste wh
   } finally {
     globalThis.document = prevDoc;
     fs.rmSync(tmpWs, { recursive: true, force: true });
+  }
+});
+
+test('deliverHandoff pre-fills left-pane Antigravity input via pure CDP bringToFront, click, Input.insertText, and focus', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const prevWindow = globalThis.window;
+  const events = [];
+  const inserted = [];
+
+  globalThis.window = {
+    focus() { events.push('window:focus'); },
+  };
+
+  try {
+    const antigravityPage = {
+      isClosed: () => false,
+      async bringToFront() { events.push('bringToFront'); },
+      context: () => ({
+        newCDPSession: async () => ({
+          async send(method, params) {
+            events.push(`cdp:${method}`);
+            if (method === 'Input.insertText') inserted.push(params.text);
+          },
+          async detach() {},
+        }),
+      }),
+      locator(sel) {
+        const isLexical = sel.includes('data-lexical-editor');
+        return {
+          first() { return this; },
+          async count() { return isLexical ? 1 : 0; },
+          async isVisible() { return isLexical; },
+          async click() { events.push('cdp:click'); },
+          async evaluate(fn) {
+            const fakeEl = {
+              dispatchEvent: (ev) => { events.push(`dom:${ev?.type || 'event'}`); },
+              focus: () => { events.push('el:focus'); },
+            };
+            return fn(fakeEl);
+          },
+        };
+      },
+    };
+
+    const res = await deliverHandoff(
+      {
+        specRelPath: '.antigravity/specs/spec-test.md',
+        specFilename: 'spec-test.md',
+        assetRelPaths: [],
+        imageCount: 0,
+      },
+      { mode: 'A', antigravityPage },
+      { sender: { osPaste: true } },
+      selectors,
+      promptsConfig
+    );
+
+    assert.equal(res.deliveredVia, 'mode_a_cdp');
+    assert.deepEqual(events, [
+      'bringToFront',
+      'cdp:click',
+      'cdp:Input.insertText',
+      'dom:input',
+      'window:focus',
+      'el:focus',
+    ]);
+    assert.equal(inserted.length, 1);
+    assert.ok(inserted[0].includes('spec-test.md'));
+  } finally {
+    globalThis.window = prevWindow;
   }
 });
