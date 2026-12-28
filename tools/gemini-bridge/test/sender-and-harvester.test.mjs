@@ -4255,6 +4255,137 @@ test('deliverHandoff pre-fills left-pane Antigravity input via pure CDP bringToF
   }
 });
 
+test('deliverHandoff recovers from stale/splash/null/closed antigravityPage via runtime.browser and routes by conversationId/title', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const prevWindow = globalThis.window;
+  globalThis.window = { focus() {} };
+
+  const makeMockPage = (url, { closed = false, title = '', hasInput = false, onInsert = null } = {}) => ({
+    url: () => url,
+    isClosed: () => closed,
+    title: async () => title,
+    bringToFront: async () => {},
+    context: () => ({
+      newCDPSession: async () => ({
+        async send(method, params) {
+          if (method === 'Input.insertText' && onInsert) onInsert(params.text);
+        },
+        async detach() {},
+      }),
+    }),
+    locator(sel) {
+      const matched = hasInput && sel.includes('data-lexical-editor');
+      return {
+        first() { return this; },
+        async count() { return matched ? 1 : 0; },
+        async isVisible() { return matched; },
+        async click() {},
+        async evaluate(fn) {
+          return fn({ dispatchEvent() {}, focus() {} });
+        },
+      };
+    },
+  });
+
+  const harvest = {
+    specRelPath: '.antigravity/specs/spec-recover.md',
+    specFilename: 'spec-recover.md',
+    assetRelPaths: [],
+    imageCount: 0,
+  };
+
+  try {
+    // 1. Stale splash page, null, and closed page all recover to the live workbench page
+    for (const badInitial of ['splash', 'null', 'closed']) {
+      const inserted = [];
+      const splashPage = makeMockPage('data:text/html;charset=utf-8,%3Csvg%3E%3C/svg%3E');
+      const blankPage = makeMockPage('about:blank');
+      const colabPage = makeMockPage('https://colab.research.google.com/drive/abc', { hasInput: true });
+      const closedPage = makeMockPage('http://127.0.0.1:52419/c/conv-old-9999', { closed: true, hasInput: true });
+      const livePage = makeMockPage('http://127.0.0.1:52419/c/conv-live-1234?project=p1', {
+        title: 'Task - HiGemini - Antigravity',
+        hasInput: true,
+        onInsert: (text) => inserted.push(text),
+      });
+      const runtime = {
+        mode: 'A',
+        antigravityPage: badInitial === 'splash' ? splashPage : (badInitial === 'closed' ? closedPage : null),
+        browser: {
+          isConnected: () => true,
+          contexts: () => [{ pages: () => [splashPage, blankPage, colabPage, livePage] }],
+        },
+      };
+      const res = await deliverHandoff(harvest, runtime, { sender: { osPaste: true } }, selectors, promptsConfig);
+      assert.equal(res.deliveredVia, 'mode_a_cdp', `expected mode_a_cdp recovery for ${badInitial}`);
+      assert.equal(runtime.antigravityPage, livePage, `expected runtime.antigravityPage updated for ${badInitial}`);
+      assert.equal(inserted.length, 1);
+      assert.ok(inserted[0].includes('spec-recover.md'));
+    }
+
+    // 2. Multi-window exact conversation routing
+    const insertedOther = [];
+    const insertedTarget = [];
+    const otherWin = makeMockPage('http://127.0.0.1:52419/c/conv-other-1111?project=p1', {
+      hasInput: true,
+      onInsert: (text) => insertedOther.push(text),
+    });
+    const targetWin = makeMockPage('http://127.0.0.1:52419/c/conv-target-2222?project=p2', {
+      hasInput: true,
+      onInsert: (text) => insertedTarget.push(text),
+    });
+    const multiRuntime = {
+      mode: 'A',
+      antigravityPage: otherWin,
+      browser: {
+        isConnected: () => true,
+        contexts: () => [{ pages: () => [otherWin, targetWin] }],
+      },
+    };
+    const multiRes = await deliverHandoff(
+      harvest,
+      multiRuntime,
+      { sender: { osPaste: true } },
+      selectors,
+      promptsConfig,
+      { conversationId: 'conv-target-2222' }
+    );
+    assert.equal(multiRes.deliveredVia, 'mode_a_cdp');
+    assert.equal(multiRuntime.antigravityPage, targetWin);
+    assert.equal(insertedOther.length, 0);
+    assert.equal(insertedTarget.length, 1);
+
+    // 3. Localhost dev preview vs Antigravity home page
+    const insertedDev = [];
+    const insertedHome = [];
+    const devPreview = makeMockPage('http://localhost:3000/', {
+      title: 'My Vite App',
+      hasInput: true,
+      onInsert: (text) => insertedDev.push(text),
+    });
+    const agHome = makeMockPage('http://127.0.0.1:52419/', {
+      title: 'Home - Antigravity',
+      hasInput: true,
+      onInsert: (text) => insertedHome.push(text),
+    });
+    const homeRuntime = {
+      mode: 'A',
+      antigravityPage: null,
+      browser: {
+        isConnected: () => true,
+        contexts: () => [{ pages: () => [devPreview, agHome] }],
+      },
+    };
+    const homeRes = await deliverHandoff(harvest, homeRuntime, { sender: { osPaste: true } }, selectors, promptsConfig);
+    assert.equal(homeRes.deliveredVia, 'mode_a_cdp');
+    assert.equal(homeRuntime.antigravityPage, agHome);
+    assert.equal(insertedDev.length, 0);
+    assert.equal(insertedHome.length, 1);
+  } finally {
+    globalThis.window = prevWindow;
+  }
+});
+
 test('sendToGemini marks accessibilityTrusted=false and degradedReason=accessibility_untrusted when TCC is denied or untrusted', async () => {
   const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
   const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));

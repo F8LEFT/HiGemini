@@ -250,6 +250,67 @@ function isGoogleLoginUrl(url) {
   return typeof url === 'string' && /^https?:\/\/accounts\.google\.com(\/|$)/i.test(url);
 }
 
+/**
+ * Returns true only for local Antigravity workbench pages (excluding Gemini tabs,
+ * Google login, Electron splash/backdrop data URLs, about:blank, and external web tabs).
+ */
+export function isAntigravityWorkbenchUrl(url) {
+  if (typeof url !== 'string' || !url) return false;
+  if (isGeminiUrl(url) || isGoogleLoginUrl(url)) return false;
+  if (/^(?:about|data|blob|devtools|chrome|chrome-extension|edge):/i.test(url)) return false;
+  if (extractConversationIdFromAntigravityUrl(url)) return true;
+  if (/^https?:\/\/(?:127\.0\.0\.1|localhost)(?::\d+)?(?:\/|$)/i.test(url)) return true;
+  if (/^(?:vscode-file|file):\/\//i.test(url)) return true;
+  return false;
+}
+
+/**
+ * Filters and ranks open CDP pages to find the Antigravity workbench page(s).
+ * Prioritizes exact conversationId match > any /c/<id> workbench > vscode-file/file > localhost.
+ */
+export function rankAntigravityPages(pages = [], options = {}) {
+  const targetConvId = typeof options?.conversationId === 'string' ? options.conversationId.trim() : '';
+  const preferredPage = options?.preferredPage || null;
+  const seen = new Set();
+  const scored = [];
+
+  const list = Array.isArray(pages) ? pages : [];
+  for (let idx = 0; idx < list.length; idx += 1) {
+    const p = list[idx];
+    if (!p || seen.has(p)) continue;
+    if (typeof p.isClosed === 'function' && p.isClosed()) continue;
+    seen.add(p);
+
+    if (typeof p.url === 'function') {
+      const url = p.url() || '';
+      if (!isAntigravityWorkbenchUrl(url)) continue;
+      const pageConvId = extractConversationIdFromAntigravityUrl(url);
+      let score = 100;
+      if (targetConvId && pageConvId === targetConvId) {
+        score = 400;
+      } else if (pageConvId) {
+        score = 300;
+      } else if (/^(?:vscode-file|file):\/\//i.test(url)) {
+        score = 200;
+      }
+      if (p === preferredPage) score += 10;
+      scored.push({ page: p, score, idx });
+    } else if (p === preferredPage) {
+      scored.push({ page: p, score: 50, idx });
+    }
+  }
+
+  scored.sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+  return scored.map((entry) => entry.page);
+}
+
+/**
+ * Picks the highest-ranked open Antigravity workbench page, or null if none exist yet.
+ */
+export function pickAntigravityPage(pages = [], options = {}) {
+  return rankAntigravityPages(pages, options)[0] || null;
+}
+
 async function waitForCdpReady(host, port, timeoutMs = 15000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -299,7 +360,7 @@ export async function resolveModeAndConnect(config, workspaceRoot, options = {})
       // In Electron (Antigravity 2.0), Target.createTarget (context.newPage()) is NOT supported.
       // Attach in standby mode when no Gemini tab is open yet; tabs opened natively will be picked up dynamically.
       const geminiPage = pages.find((p) => isGeminiUrl(p.url())) || null;
-      const antigravityPage = pages.find((p) => !isGeminiUrl(p.url()) && !isGoogleLoginUrl(p.url())) || null;
+      const antigravityPage = pickAntigravityPage(pages);
 
       return {
         mode: 'A',

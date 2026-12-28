@@ -252,11 +252,11 @@
   },
   "antigravity": {
     "input": [
+      "div[contenteditable='true'][data-lexical-editor='true']",
       "div[contenteditable='true'][role='textbox']",
       "textarea[placeholder*='Ask']",
       "textarea[placeholder*='Message']",
       "textarea[placeholder*='输入']",
-      "div[contenteditable='true'][data-lexical-editor='true']",
       "div[contenteditable='true']",
       "textarea"
     ]

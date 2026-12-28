@@ -1,7 +1,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { CDP_CONNECT_OPTIONS, buildModeBSpawnArgs, probeCdp, resolveModeAndConnect, resolveModeBProfileDir } from '../src/mode-resolver.mjs';
+import {
+  CDP_CONNECT_OPTIONS,
+  buildModeBSpawnArgs,
+  isAntigravityWorkbenchUrl,
+  pickAntigravityPage,
+  probeCdp,
+  rankAntigravityPages,
+  resolveModeAndConnect,
+  resolveModeBProfileDir,
+} from '../src/mode-resolver.mjs';
 import { cocoaToQuartzRect, computeSplitRects } from '../src/window-tiler.mjs';
 import { getGlobalBridgePaths } from '../src/session-store.mjs';
 
@@ -127,4 +136,48 @@ test('CDP_CONNECT_OPTIONS disables Playwright default media/theme overrides', as
       `connectOverCDP call must pass CDP_CONNECT_OPTIONS: ${call}`
     );
   }
+});
+
+test('isAntigravityWorkbenchUrl and pickAntigravityPage skip splash, blank, Gemini, and external tabs', () => {
+  const mkPage = (url, closed = false) => ({
+    url: () => url,
+    isClosed: () => closed,
+  });
+
+  // Accepted URLs
+  assert.equal(isAntigravityWorkbenchUrl('http://127.0.0.1:52419/c/a3636c5b-8587-4b36-903e-f1b7d6d79e4f?project=abc'), true);
+  assert.equal(isAntigravityWorkbenchUrl('http://localhost:52419/'), true);
+  assert.equal(isAntigravityWorkbenchUrl('vscode-file://vscode-app/workbench.html'), true);
+  assert.equal(isAntigravityWorkbenchUrl('file:///Applications/Antigravity.app/index.html'), true);
+
+  // Rejected URLs
+  assert.equal(isAntigravityWorkbenchUrl('https://gemini.google.com/app/987ead1dc289d737'), false);
+  assert.equal(isAntigravityWorkbenchUrl('https://accounts.google.com/signin'), false);
+  assert.equal(isAntigravityWorkbenchUrl('data:text/html,<!doctype html><html></html>'), false);
+  assert.equal(isAntigravityWorkbenchUrl('about:blank'), false);
+  assert.equal(isAntigravityWorkbenchUrl('blob:https://example.com/123'), false);
+  assert.equal(isAntigravityWorkbenchUrl('devtools://devtools/bundled/inspector.html'), false);
+  assert.equal(isAntigravityWorkbenchUrl('chrome-extension://abcdef/popup.html'), false);
+  assert.equal(isAntigravityWorkbenchUrl('https://colab.research.google.com/drive/13OFyUKPF'), false);
+  assert.equal(isAntigravityWorkbenchUrl(''), false);
+
+  const geminiPage = mkPage('https://gemini.google.com/app/987ead1dc289d737');
+  const backdropPage = mkPage('data:text/html,<!doctype html><html style="background:%23F5F7FF"></html>');
+  const blankPage = mkPage('about:blank');
+  const splashPage = mkPage('data:text/html;charset=utf-8,%3Csvg%3E%3C/svg%3E');
+  const colabPage = mkPage('https://colab.research.google.com/drive/13OFyUKPFtNcwQ6NPIVbcOH3rEBy3EodK');
+  const workbenchPage = mkPage('http://127.0.0.1:52419/c/a3636c5b-8587-4b36-903e-f1b7d6d79e4f?project=5e197275');
+
+  const electronPages = [geminiPage, backdropPage, blankPage, splashPage, colabPage, workbenchPage];
+  assert.equal(pickAntigravityPage(electronPages), workbenchPage);
+  assert.deepEqual(rankAntigravityPages(electronPages), [workbenchPage]);
+
+  // Multi-window conversation matching
+  const convA = mkPage('http://127.0.0.1:52419/c/conv-aaaa1111?project=p1');
+  const convB = mkPage('http://127.0.0.1:52419/c/conv-bbbb2222?project=p2');
+  assert.equal(pickAntigravityPage([convA, convB], { conversationId: 'conv-bbbb2222' }), convB);
+  assert.equal(pickAntigravityPage([convA, convB], { conversationId: 'conv-aaaa1111' }), convA);
+
+  // Startup before workbench exists
+  assert.equal(pickAntigravityPage([geminiPage, backdropPage, blankPage, splashPage, colabPage]), null);
 });

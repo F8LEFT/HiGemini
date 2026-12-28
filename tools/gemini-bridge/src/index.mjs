@@ -31,7 +31,9 @@ import {
   extractConversationIdFromAntigravityUrl,
   extractWorkspaceNameFromAntigravityTitle,
   findChromiumBinary,
+  isAntigravityWorkbenchUrl,
   isGeminiUrl,
+  pickAntigravityPage,
   probeCdp,
   resolveModeAndConnect,
 } from './mode-resolver.mjs';
@@ -866,7 +868,9 @@ export async function startBridge(options = {}) {
             },
           }
         );
-        const delivery = await deliverHandoff(harvested, runtime, config, selectors, promptsConfig);
+        const delivery = await deliverHandoff(harvested, runtime, config, selectors, promptsConfig, {
+          conversationId: resolved.conversationId || '',
+        });
         return {
           ok: true,
           ...harvested,
@@ -958,6 +962,7 @@ export async function startBridge(options = {}) {
       if (shuttingDown) return;
       if (runtime.browser === browser) {
         runtime.geminiPage = null;
+        runtime.antigravityPage = null;
         console.log('[gemini-bridge] CDP disconnected (client may have restarted). Will auto-reconnect on scan...');
       }
     });
@@ -1077,6 +1082,17 @@ export async function startBridge(options = {}) {
       if (!isBrowserConnected()) {
         const ok = await ensureCdpConnected({ allowLaunchModeB: false });
         if (!ok) return;
+      }
+      if (
+        runtime.mode === 'A'
+        && (
+          !runtime.antigravityPage
+          || runtime.antigravityPage.isClosed()
+          || !isAntigravityWorkbenchUrl(runtime.antigravityPage.url())
+        )
+      ) {
+        const refreshed = pickAntigravityPage(collectBrowserPages(runtime.browser));
+        if (refreshed) runtime.antigravityPage = refreshed;
       }
       for (const ctx of runtime.browser.contexts()) {
         attachContext(ctx).catch(() => {});
