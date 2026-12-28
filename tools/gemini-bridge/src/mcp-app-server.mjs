@@ -278,7 +278,7 @@ function appResult(data) {
 
 const server = new McpServer({
   name: 'hi-gemini',
-  version: '2.5.0',
+  version: '2.6.0',
 });
 
 // UI Resource (single self-contained HTML bundled by scripts/build-mcp-app.mjs)
