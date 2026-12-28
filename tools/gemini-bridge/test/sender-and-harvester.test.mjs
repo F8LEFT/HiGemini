@@ -4254,3 +4254,85 @@ test('deliverHandoff pre-fills left-pane Antigravity input via pure CDP bringToF
     globalThis.window = prevWindow;
   }
 });
+
+test('sendToGemini marks accessibilityTrusted=false and degradedReason=accessibility_untrusted when TCC is denied or untrusted', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-a11y-degrade-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-a11y-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const fakeInputEl = {
+      getBoundingClientRect: () => ({ left: 84, top: 718, width: 426, height: 24 }),
+    };
+    const makePage = () => ({
+      url: () => 'https://gemini.google.com/app/abc123def456',
+      isClosed: () => false,
+      on() {},
+      off() {},
+      async goto() {},
+      async evaluate() { return { previewCount: 0, loadingCount: 0, errorCount: 0 }; },
+      locator(sel) {
+        const isInput = sel.includes('contenteditable') || sel.includes('textarea');
+        return {
+          first() { return this; },
+          nth() { return this; },
+          async count() { return isInput ? 1 : 0; },
+          async isVisible() { return isInput; },
+          async click() {},
+          async evaluate(fn) { return fn(fakeInputEl); },
+        };
+      },
+    });
+
+    // Subcase 1: Initial OS click returns accessibility_denied
+    const res1 = await sendToGemini(
+      makePage(),
+      { intentModeId: 'none', userInput: '测试降级', viewportOrigin: { x: 820, y: 70 } },
+      {
+        workspaceRoot: tmpWs,
+        config: { modeB: { appUrl: 'https://gemini.google.com/app' }, sender: { osPaste: true, autoSubmit: false, osPasteFocusSettleMs: 0 } },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        platform: 'darwin',
+        writeClipboardText: async () => true,
+        triggerOsClickAt: async () => ({ ok: false, reason: 'accessibility_denied', needsAccessibilityPermission: true }),
+      }
+    );
+    assert.equal(res1.accessibilityTrusted, false);
+    assert.equal(res1.degradedReason, 'accessibility_untrusted');
+
+    const { lastSendDebugPath } = getGlobalBridgePaths();
+    const debugSnap1 = JSON.parse(fs.readFileSync(lastSendDebugPath, 'utf8'));
+    assert.equal(debugSnap1.accessibilityTrusted, false);
+    assert.equal(debugSnap1.degradedReason, 'accessibility_untrusted');
+
+    // Subcase 2: Daemon reports deps.accessibilityTrusted === false
+    const res2 = await sendToGemini(
+      makePage(),
+      { intentModeId: 'none', userInput: '测试无权限状态' },
+      {
+        workspaceRoot: tmpWs,
+        config: { modeB: { appUrl: 'https://gemini.google.com/app' }, sender: { osPaste: true, autoSubmit: false } },
+        selectors,
+        promptsConfig,
+        skipSessionRouting: true,
+        syncGlobal: true,
+        platform: 'darwin',
+        accessibilityTrusted: false,
+        writeClipboardText: async () => true,
+      }
+    );
+    assert.equal(res2.accessibilityTrusted, false);
+    assert.equal(res2.degradedReason, 'accessibility_untrusted');
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});

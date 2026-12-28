@@ -158,6 +158,115 @@ const html = `<!DOCTYPE html>
       background: var(--color-background-warning, rgba(245, 158, 11, 0.18));
       color: var(--color-text-warning, #b45309);
     }
+    .badge.danger {
+      background: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+      color: var(--color-text-danger, #b91c1c);
+    }
+    .badge.badge-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .badge.badge-btn.danger {
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .badge.badge-btn:hover {
+      filter: brightness(0.95);
+    }
+    .onboarding-card {
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      background: var(--color-background-secondary, #ffffff);
+    }
+    .onboarding-card[hidden] {
+      display: none;
+    }
+    .onb-step {
+      border: 1px solid var(--color-border-primary, rgba(15, 23, 42, 0.1));
+      background: var(--color-background-primary, #f8fafc);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .onb-step[hidden] {
+      display: none;
+    }
+    .onb-step.done {
+      border-color: rgba(16, 185, 129, 0.3);
+      background: var(--color-background-success, rgba(16, 185, 129, 0.08));
+      color: var(--color-text-success, #047857);
+      font-weight: 600;
+      padding: 7px 11px;
+    }
+    .onb-step.warn {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--color-background-warning, rgba(245, 158, 11, 0.1));
+    }
+    .onb-step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .onb-step-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--color-text-secondary, #475569);
+    }
+    .onb-tip {
+      margin: 0;
+      font-size: 11.2px;
+      color: var(--color-text-secondary, #64748b);
+      line-height: 1.45;
+    }
+    details.launcher-card {
+      padding: 13px 15px;
+    }
+    details.launcher-card > summary.launcher-card-summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      user-select: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    details.launcher-card > summary.launcher-card-summary::-webkit-details-marker {
+      display: none;
+    }
+    .launcher-summary-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .launcher-summary-left::before {
+      content: '▸';
+      font-size: 10px;
+      color: var(--color-text-secondary, #64748b);
+      transition: transform 120ms ease;
+    }
+    details.launcher-card[open] > summary.launcher-card-summary .launcher-summary-left::before {
+      transform: rotate(90deg);
+    }
+    .launcher-summary-meta {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--color-text-secondary, #64748b);
+    }
+    details.launcher-card[open] > .launcher-card-body {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
     .source-row {
       display: flex;
       align-items: center;
@@ -516,6 +625,7 @@ const html = `<!DOCTYPE html>
         <div class="status-row">
           <span class="badge" id="badge-daemon">守护进程: 检测中…</span>
           <span class="badge" id="badge-modea">Mode A (19222): 检测中…</span>
+          <button type="button" class="badge badge-btn" id="badge-a11y" hidden>辅助权限: 检测中…</button>
         </div>
         <div class="btn-row">
           <button type="button" id="btn-restart">↻ 重启</button>
@@ -529,11 +639,42 @@ const html = `<!DOCTYPE html>
       </div>
     </section>
 
-    <!-- 2. Mode A 桌面启动器目标状态卡片 -->
-    <section class="card">
+    <!-- 1.5 双步启用前准备向导（全绿自动隐藏） -->
+    <section class="card onboarding-card" id="onboarding-card" hidden>
       <div class="card-head">
-        <h2>2. Mode A 桌面启动器配置</h2>
+        <h2 id="onboarding-title">⚡ 启用前准备（已完成 0/2）</h2>
       </div>
+      <div class="onb-step" id="onb-step-port">
+        <div class="onb-step-head">
+          <span id="onb-port-title">第 1 步：开启内置浏览器 19222 调试端口</span>
+        </div>
+        <p class="onb-step-desc" id="onb-port-desc">请在下方「2. Mode A 桌面启动器配置」一键注入 19222 端口参数。</p>
+        <div class="btn-row" id="onb-port-actions">
+          <button type="button" class="primary" id="btn-jump-launcher">⚡ 前往一键注入 19222 端口</button>
+          <button type="button" id="btn-recheck-port" hidden>↻ 重新检测端口</button>
+        </div>
+      </div>
+      <div class="onb-step" id="onb-step-a11y" hidden>
+        <div class="onb-step-head">
+          <span id="onb-a11y-title">第 2 步：授予 macOS 辅助功能权限</span>
+        </div>
+        <p class="onb-step-desc" id="onb-a11y-desc">用于点击「填入」时触发系统级真实 ⌘V 规避网页端风控拒答（仅在点击瞬间执行，无后台键鼠监听）。</p>
+        <div class="btn-row" id="onb-a11y-actions">
+          <button type="button" class="primary" id="btn-request-a11y">🔑 唤起授权并打开系统设置</button>
+          <button type="button" id="btn-recheck-a11y">↻ 我已开启，重新检测</button>
+        </div>
+        <p class="onb-tip" id="onb-a11y-tip">若系统列表中对应开关已开启仍提示未授权（常见于客户端更新或重新注入后），请将该开关<strong>先关闭再重新打开</strong>（或点 - 移除后重新唤起）以刷新系统签名。</p>
+      </div>
+      <div class="notice" id="onboarding-notice"></div>
+    </section>
+
+    <!-- 2. Mode A 桌面启动器目标状态卡片（全绿默认折叠） -->
+    <details class="card launcher-card" id="launcher-card-details" open>
+      <summary class="launcher-card-summary" id="launcher-card-summary">
+        <span class="launcher-summary-left">2. Mode A 桌面启动器配置</span>
+        <span class="launcher-summary-meta" id="launcher-card-summary-meta"></span>
+      </summary>
+      <div class="launcher-card-body">
       <div class="source-row">
         <span class="source-label">基准来源</span>
         <select id="launcherSelect" aria-label="基准来源启动器"></select>
@@ -614,7 +755,8 @@ const html = `<!DOCTYPE html>
           </label>
         </div>
       </details>
-    </section>
+      </div>
+    </details>
 
     <!-- 3. 偏好设置精简区 -->
     <section class="card">
@@ -746,6 +888,115 @@ const launcherHtml = `<!DOCTYPE html>
       background: var(--color-background-warning, rgba(245, 158, 11, 0.18));
       color: var(--color-text-warning, #b45309);
     }
+    .badge.danger {
+      background: var(--color-background-danger, rgba(239, 68, 68, 0.16));
+      color: var(--color-text-danger, #b91c1c);
+    }
+    .badge.badge-btn {
+      appearance: none;
+      border: 1px solid transparent;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .badge.badge-btn.danger {
+      border-color: rgba(239, 68, 68, 0.35);
+    }
+    .badge.badge-btn:hover {
+      filter: brightness(0.95);
+    }
+    .onboarding-card {
+      border: 1px solid rgba(245, 158, 11, 0.42);
+      background: var(--color-background-secondary, #ffffff);
+    }
+    .onboarding-card[hidden] {
+      display: none;
+    }
+    .onb-step {
+      border: 1px solid var(--color-border-primary, rgba(15, 23, 42, 0.1));
+      background: var(--color-background-primary, #f8fafc);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+    .onb-step[hidden] {
+      display: none;
+    }
+    .onb-step.done {
+      border-color: rgba(16, 185, 129, 0.3);
+      background: var(--color-background-success, rgba(16, 185, 129, 0.08));
+      color: var(--color-text-success, #047857);
+      font-weight: 600;
+      padding: 7px 11px;
+    }
+    .onb-step.warn {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: var(--color-background-warning, rgba(245, 158, 11, 0.1));
+    }
+    .onb-step-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      font-size: 12.5px;
+      font-weight: 600;
+    }
+    .onb-step-desc {
+      margin: 0;
+      font-size: 12px;
+      color: var(--color-text-secondary, #475569);
+    }
+    .onb-tip {
+      margin: 0;
+      font-size: 11.2px;
+      color: var(--color-text-secondary, #64748b);
+      line-height: 1.45;
+    }
+    details.launcher-card {
+      padding: 13px 15px;
+    }
+    details.launcher-card > summary.launcher-card-summary {
+      cursor: pointer;
+      list-style: none;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      user-select: none;
+      font-size: 13px;
+      font-weight: 600;
+    }
+    details.launcher-card > summary.launcher-card-summary::-webkit-details-marker {
+      display: none;
+    }
+    .launcher-summary-left {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .launcher-summary-left::before {
+      content: '▸';
+      font-size: 10px;
+      color: var(--color-text-secondary, #64748b);
+      transition: transform 120ms ease;
+    }
+    details.launcher-card[open] > summary.launcher-card-summary .launcher-summary-left::before {
+      transform: rotate(90deg);
+    }
+    .launcher-summary-meta {
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--color-text-secondary, #64748b);
+    }
+    details.launcher-card[open] > .launcher-card-body {
+      margin-top: 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
     .url-row {
       display: flex;
       gap: 7px;
@@ -870,10 +1121,46 @@ const launcherHtml = `<!DOCTYPE html>
       font-size: 11.5px;
       color: var(--color-text-secondary, #64748b);
     }
+    .a11y-alert-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      flex-wrap: wrap;
+      padding: 8px 10px;
+      border-radius: 9px;
+      border: 1px solid rgba(245, 158, 11, 0.48);
+      background: var(--color-background-warning, rgba(245, 158, 11, 0.16));
+      color: var(--color-text-warning, #b45309);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .a11y-alert-bar[hidden] {
+      display: none;
+    }
+    .a11y-alert-btn {
+      appearance: none;
+      border: none;
+      background: #d97706;
+      color: #ffffff;
+      border-radius: 7px;
+      padding: 4px 9px;
+      font-family: inherit;
+      font-size: 11.5px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .a11y-alert-btn:hover:not(:disabled) {
+      background: #b45309;
+    }
   </style>
 </head>
 <body>
   <div class="jump-card">
+    <div class="a11y-alert-bar" id="a11y-alert-bar" hidden>
+      <span>⚠️ 未授 macOS 辅助权限（高拒答风险）</span>
+      <button type="button" class="a11y-alert-btn" id="btn-launcher-a11y">🔑 开启辅助权限</button>
+    </div>
     <div class="head">
       <h1>✨ Hi Gemini</h1>
       <button type="button" id="btn-refresh" title="刷新状态">🔄</button>

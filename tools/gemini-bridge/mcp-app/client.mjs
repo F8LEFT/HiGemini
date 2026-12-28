@@ -89,6 +89,10 @@ let pendingConfirmAction = null;
 let autoSaveTimer = null;
 let autoSaveHintTimer = null;
 let activePreset = 'balanced';
+let launcherCardUserToggled = false;
+let launcherCardUserOpen = false;
+let pendingRestartPollTimer = null;
+let lastFocusRefreshAt = 0;
 
 function getAllSources() {
   const scanSources = (currentState && currentState.launcherScan && Array.isArray(currentState.launcherScan.sources))
@@ -253,6 +257,172 @@ function renderTargetCard() {
   $('advanced-summary').textContent = `⚙️ 高级参数与环境变量微调（端口 ${debugPort}${envSuffix}）`;
 }
 
+function getInjectedLauncherEntry(state) {
+  const scan = (state && state.launcherScan) || {};
+  const port = (state && state.status && state.status.modeAPort) || scan.debugPort || 19222;
+  const wrapper = (scan.sources || []).find((s) => s && s.kind === 'wrapper' && s.isInjected && s.parsedPort === port);
+  if (wrapper) return { injected: true, name: wrapper.name || '启动器', port };
+  for (const target of Object.values(scan.generatedTargets || {})) {
+    if (target && target.exists && target.parsedPort === port) {
+      return { injected: true, name: String(target.path || '').split('/').pop() || '启动器', port };
+    }
+  }
+  return { injected: false, name: '', port };
+}
+
+function stopPendingRestartPolling() {
+  if (pendingRestartPollTimer) {
+    clearInterval(pendingRestartPollTimer);
+    pendingRestartPollTimer = null;
+  }
+}
+
+function syncPendingRestartPolling(shouldPoll) {
+  if (!shouldPoll) {
+    stopPendingRestartPolling();
+    return;
+  }
+  if (pendingRestartPollTimer) return;
+  pendingRestartPollTimer = setInterval(() => {
+    if (document.visibilityState !== 'visible') return;
+    refreshState({ forceRefresh: true }).catch(() => {});
+  }, 3000);
+}
+
+function updateLauncherSummaryMeta(state = currentState) {
+  const summaryMeta = $('launcher-card-summary-meta');
+  if (!summaryMeta || !state) return;
+  const status = state.status || {};
+  const portReady = Boolean(status.modeAReachable);
+  const injectedInfo = getInjectedLauncherEntry(state);
+  const pendingRestart = !portReady && injectedInfo.injected;
+  const details = $('launcher-card-details');
+  const isOpen = Boolean(details && details.open);
+  const actionSuffix = isOpen ? '点击收起' : '点击展开修改或还原';
+
+  if (portReady && injectedInfo.injected) {
+    summaryMeta.textContent = `🟢 已注入 ${injectedInfo.name} · ${injectedInfo.port} 就绪 · ${actionSuffix}`;
+  } else if (portReady) {
+    summaryMeta.textContent = `🟢 ${injectedInfo.port} 端口已就绪 · ${actionSuffix}`;
+  } else if (pendingRestart) {
+    summaryMeta.textContent = `🟡 已注入 ${injectedInfo.name} · 待 ⌘Q 重启生效`;
+  } else {
+    summaryMeta.textContent = `🟡 端口 ${injectedInfo.port} 未开启`;
+  }
+}
+
+function setLauncherDetailsOpen(open) {
+  const details = $('launcher-card-details');
+  if (!details) return;
+  details.open = Boolean(open);
+  updateLauncherSummaryMeta();
+}
+
+function renderOnboardingAndCollapse(state) {
+  const status = (state && state.status) || {};
+  const a11y = (state && state.accessibility) || { supported: false, trusted: true };
+  const portReady = Boolean(status.modeAReachable);
+  const a11ySupported = Boolean(a11y.supported);
+  const a11yReady = !a11ySupported || Boolean(a11y.trusted);
+  const allGreen = portReady && a11yReady;
+  const injectedInfo = getInjectedLauncherEntry(state);
+  const pendingRestart = !portReady && injectedInfo.injected;
+
+  const badgeA11y = $('badge-a11y');
+  if (badgeA11y) {
+    badgeA11y.hidden = !a11ySupported;
+    if (a11ySupported) {
+      if (a11y.trusted) {
+        badgeA11y.textContent = '🟢 辅助权限已就绪';
+        badgeA11y.className = 'badge badge-btn ok';
+        badgeA11y.title = 'macOS 辅助功能权限已开启，点击「填入」可走系统级真实 ⌘V';
+      } else {
+        badgeA11y.textContent = '🔴 辅助权限未授权（高拒答风险）';
+        badgeA11y.className = 'badge badge-btn danger';
+        badgeA11y.title = '点击前往授权引导';
+      }
+    }
+  }
+
+  const card = $('onboarding-card');
+  const titleEl = $('onboarding-title');
+  const stepPort = $('onb-step-port');
+  const portTitle = $('onb-port-title');
+  const portDesc = $('onb-port-desc');
+  const portActions = $('onb-port-actions');
+  const btnJump = $('btn-jump-launcher');
+  const btnRecheckPort = $('btn-recheck-port');
+
+  const stepA11y = $('onb-step-a11y');
+  const a11yTitle = $('onb-a11y-title');
+  const a11yDesc = $('onb-a11y-desc');
+  const a11yActions = $('onb-a11y-actions');
+  const a11yTip = $('onb-a11y-tip');
+
+  if (card) card.hidden = allGreen;
+
+  const totalSteps = a11ySupported ? 2 : 1;
+  const doneSteps = (portReady ? 1 : 0) + (a11ySupported && a11y.trusted ? 1 : 0);
+  if (titleEl) {
+    titleEl.textContent = `⚡ 启用前准备（已完成 ${doneSteps}/${totalSteps}）`;
+  }
+
+  if (stepPort && portTitle && portDesc) {
+    if (portReady) {
+      stepPort.className = 'onb-step done';
+      portTitle.textContent = `✅ 第 1 步已完成：${injectedInfo.port} 端口已连通`;
+      portDesc.hidden = true;
+      if (portActions) portActions.hidden = true;
+    } else if (pendingRestart) {
+      stepPort.className = 'onb-step warn';
+      portTitle.textContent = `⏳ 第 1 步待完成：启动器已注入 ${injectedInfo.port} 端口，请重启生效`;
+      portDesc.hidden = false;
+      portDesc.textContent = `启动器（${injectedInfo.name}）已写入 ${injectedInfo.port} 端口参数，请按 ⌘Q 完全退出当前 Antigravity，再从桌面双击刚注入的启动器重新打开（仅关窗口或点旧 Dock 图标可能不生效）。`;
+      if (portActions) portActions.hidden = false;
+      if (btnJump) btnJump.hidden = true;
+      if (btnRecheckPort) btnRecheckPort.hidden = false;
+    } else {
+      stepPort.className = 'onb-step';
+      portTitle.textContent = `第 1 步：开启内置浏览器 ${injectedInfo.port} 调试端口`;
+      portDesc.hidden = false;
+      portDesc.textContent = `尚未检测到 ${injectedInfo.port} 端口，请在下方「2. Mode A 桌面启动器配置」一键注入启动参数。`;
+      if (portActions) portActions.hidden = false;
+      if (btnJump) btnJump.hidden = false;
+      if (btnRecheckPort) btnRecheckPort.hidden = false;
+    }
+  }
+
+  if (stepA11y && a11yTitle && a11yDesc) {
+    stepA11y.hidden = !a11ySupported;
+    if (a11ySupported) {
+      if (a11y.trusted) {
+        stepA11y.className = 'onb-step done';
+        a11yTitle.textContent = '✅ 第 2 步已完成：macOS 辅助功能权限已就绪';
+        a11yDesc.hidden = true;
+        if (a11yActions) a11yActions.hidden = true;
+        if (a11yTip) a11yTip.hidden = true;
+      } else {
+        stepA11y.className = 'onb-step warn';
+        a11yTitle.textContent = '第 2 步：授予 macOS 辅助功能权限';
+        a11yDesc.hidden = false;
+        if (a11yActions) a11yActions.hidden = false;
+        if (a11yTip) a11yTip.hidden = false;
+      }
+    }
+  }
+
+  if (!portReady) {
+    setLauncherDetailsOpen(true);
+  } else if (allGreen && !launcherCardUserToggled) {
+    setLauncherDetailsOpen(false);
+  } else if (launcherCardUserToggled) {
+    setLauncherDetailsOpen(launcherCardUserOpen);
+  }
+  updateLauncherSummaryMeta(state);
+
+  syncPendingRestartPolling(pendingRestart);
+}
+
 function renderBudgetPresets() {
   const pills = document.querySelectorAll('#budget-presets .preset-pill');
   pills.forEach((btn) => {
@@ -362,6 +532,8 @@ function applyState(state) {
   } else {
     renderTargetCard();
   }
+
+  renderOnboardingAndCollapse(state);
 }
 
 async function callAppTool(name, args = {}) {
@@ -375,8 +547,9 @@ async function callAppTool(name, args = {}) {
   return parseToolJson(result);
 }
 
-async function refreshState() {
-  const state = await callAppTool('bridge_get_state', {});
+async function refreshState(options = {}) {
+  const forceRefresh = Boolean(options && options.forceRefresh);
+  const state = await callAppTool('bridge_get_state', forceRefresh ? { forceRefresh: true } : {});
   if (state) applyState(state);
   return state;
 }
@@ -503,13 +676,126 @@ function wireEvents() {
   $('btn-refresh').addEventListener('click', (e) =>
     setBusy(e.currentTarget, '检测中…', async () => {
       try {
-        await refreshState();
+        await refreshState({ forceRefresh: true });
         showNotice('status-notice', '', 'ok');
       } catch (err) {
         showNotice('status-notice', `❌ 刷新失败：${err.message || err}`, 'err');
       }
     })
   );
+
+  const badgeA11y = $('badge-a11y');
+  if (badgeA11y) {
+    badgeA11y.addEventListener('click', () => {
+      const target = $('onb-step-a11y') && !$('onb-step-a11y').hidden
+        ? $('onb-step-a11y')
+        : $('onboarding-card');
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    });
+  }
+
+  const launcherSummary = $('launcher-card-summary');
+  const launcherDetails = $('launcher-card-details');
+  if (launcherSummary && launcherDetails) {
+    launcherSummary.addEventListener('click', () => {
+      launcherCardUserToggled = true;
+      launcherCardUserOpen = !launcherDetails.open;
+    });
+  }
+  if (launcherDetails) {
+    launcherDetails.addEventListener('toggle', () => {
+      updateLauncherSummaryMeta();
+    });
+  }
+
+  const btnJumpLauncher = $('btn-jump-launcher');
+  if (btnJumpLauncher) {
+    btnJumpLauncher.addEventListener('click', () => {
+      launcherCardUserToggled = true;
+      launcherCardUserOpen = true;
+      setLauncherDetailsOpen(true);
+      const target = $('launcher-card-details');
+      if (target && typeof target.scrollIntoView === 'function') {
+        target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      }
+    });
+  }
+
+  const btnRecheckPort = $('btn-recheck-port');
+  if (btnRecheckPort) {
+    btnRecheckPort.addEventListener('click', (e) =>
+      setBusy(e.currentTarget, '检测中…', async () => {
+        try {
+          const next = await refreshState({ forceRefresh: true });
+          const ready = Boolean(next && next.status && next.status.modeAReachable);
+          showNotice(
+            'onboarding-notice',
+            ready ? '✅ 19222 端口已连通！' : '⏳ 尚未检测到 19222 端口，请确认已按 ⌘Q 完全退出并从桌面启动器重新打开。',
+            ready ? 'ok' : 'warn'
+          );
+        } catch (err) {
+          showNotice('onboarding-notice', `❌ 检测失败：${err.message || err}`, 'err');
+        }
+      })
+    );
+  }
+
+  const btnRequestA11y = $('btn-request-a11y');
+  if (btnRequestA11y) {
+    btnRequestA11y.addEventListener('click', (e) =>
+      setBusy(e.currentTarget, '正在打开设置…', async () => {
+        try {
+          const res = await callAppTool('bridge_request_accessibility', {});
+          await refreshState({ forceRefresh: true });
+          if (res && res.trusted) {
+            showNotice('onboarding-notice', '✅ macOS 辅助功能权限已就绪！', 'ok');
+          } else {
+            showNotice(
+              'onboarding-notice',
+              '🔑 已唤起授权并打开「系统设置 → 隐私与安全性 → 辅助功能」，勾选 Antigravity 后切回本面板会自动复检（若已勾选仍提示未授权，请先关再开）。',
+              'warn'
+            );
+          }
+        } catch (err) {
+          showNotice('onboarding-notice', `❌ 唤起授权失败：${err.message || err}`, 'err');
+        }
+      })
+    );
+  }
+
+  const btnRecheckA11y = $('btn-recheck-a11y');
+  if (btnRecheckA11y) {
+    btnRecheckA11y.addEventListener('click', (e) =>
+      setBusy(e.currentTarget, '检测中…', async () => {
+        try {
+          const next = await refreshState({ forceRefresh: true });
+          const trusted = Boolean(next && next.accessibility && next.accessibility.trusted);
+          showNotice(
+            'onboarding-notice',
+            trusted
+              ? '✅ macOS 辅助功能权限已就绪！'
+              : '🔴 仍未检测到辅助功能权限。若列表开关已打开，请先关闭再重新打开（或点 - 移除后重新唤起）以刷新系统签名。',
+            trusted ? 'ok' : 'warn'
+          );
+        } catch (err) {
+          showNotice('onboarding-notice', `❌ 检测失败：${err.message || err}`, 'err');
+        }
+      })
+    );
+  }
+
+  const triggerFocusRefresh = () => {
+    const now = Date.now();
+    if (now - lastFocusRefreshAt < 1500) return;
+    lastFocusRefreshAt = now;
+    refreshState({ forceRefresh: true }).catch(() => {});
+  };
+  window.addEventListener('focus', triggerFocusRefresh);
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') triggerFocusRefresh();
+  });
 
   $('btn-restart').addEventListener('click', (e) =>
     setBusy(e.currentTarget, '重启中…', async () => {

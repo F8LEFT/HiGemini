@@ -58,6 +58,7 @@ test('mcp-app-server exposes open_hi_gemini entrypoints, app-only tools, and ui:
 
     for (const appOnlyName of [
       'bridge_get_state',
+      'bridge_request_accessibility',
       'bridge_start_or_focus',
       'bridge_restart_daemon',
       'bridge_stop_daemon',
@@ -82,6 +83,11 @@ test('mcp-app-server exposes open_hi_gemini entrypoints, app-only tools, and ui:
     assert.ok(!resource.contents[0].text.includes('bindings-list'), 'Global console must not render bindings-list');
     assert.ok(!resource.contents[0].text.includes('btn-start-focus'), 'Global console must not render btn-start-focus');
     assert.ok(resource.contents[0].text.includes('allowAutoFallbackModeB'), 'Global console must expose allowAutoFallbackModeB toggle');
+    assert.ok(resource.contents[0].text.includes('badge-a11y'), 'Global console must expose accessibility status badge');
+    assert.ok(resource.contents[0].text.includes('onboarding-card'), 'Global console must expose dual-step onboarding card');
+    assert.ok(resource.contents[0].text.includes('launcher-card-details'), 'Global console must wrap launcher card in collapsible details');
+    assert.ok(resource.contents[0].text.includes('btn-request-a11y'), 'Global console must include one-click accessibility request button');
+    assert.match(resource.contents[0].text, /⌘Q|\\u2318Q/, 'Global console must explain full ⌘Q quit for pending_restart');
     assert.ok(resource.contents[0].text.length < 1024 * 1024, 'App HTML must stay under 1 MiB');
 
     const launcherRes = await client.readResource({ uri: 'ui://hi-gemini/launcher.html' });
@@ -94,6 +100,8 @@ test('mcp-app-server exposes open_hi_gemini entrypoints, app-only tools, and ui:
     assert.ok(launcherRes.contents[0].text.includes('btn-unbind'));
     assert.ok(launcherRes.contents[0].text.includes('btn-open-mode-b'), 'Launcher HTML must include emergency Mode B button');
     assert.ok(launcherRes.contents[0].text.includes('badge-conv'), 'Launcher HTML must show owning conversation badge');
+    assert.ok(launcherRes.contents[0].text.includes('a11y-alert-bar'), 'Launcher HTML must include accessibility alert strip');
+    assert.ok(launcherRes.contents[0].text.includes('btn-launcher-a11y'), 'Launcher HTML must include quick accessibility authorize button');
     assert.ok(launcherRes.contents[0].text.length < 1024 * 1024, 'Launcher HTML must stay under 1 MiB');
 
     const badBind = await client.callTool({
@@ -149,12 +157,15 @@ test('mcp-app-server exposes open_hi_gemini entrypoints, app-only tools, and ui:
     const callRes = await client.callTool({ name: 'open_hi_gemini', arguments: { autoLaunch: false } });
     assert.ok(callRes.structuredContent, 'open_hi_gemini must return structuredContent');
     assert.ok('status' in callRes.structuredContent);
+    assert.ok(callRes.structuredContent.accessibility && typeof callRes.structuredContent.accessibility.supported === 'boolean');
+    assert.ok(callRes.structuredContent.launcherHint && typeof callRes.structuredContent.launcherHint.injected === 'boolean');
     assert.ok('config' in callRes.structuredContent);
     assert.equal(callRes.structuredContent.bindings, undefined, 'open_hi_gemini must NOT leak other conversations bindings');
 
     const settingsCall = await client.callTool({ name: 'open_hi_gemini_settings', arguments: {} });
     assert.ok(settingsCall.structuredContent, 'open_hi_gemini_settings must return structuredContent');
     assert.equal(settingsCall.structuredContent.autoLaunchResult, undefined);
+    assert.ok(settingsCall.structuredContent.accessibility && typeof settingsCall.structuredContent.accessibility.supported === 'boolean');
     assert.ok('hostAppPath' in settingsCall.structuredContent);
     assert.ok('launcherScan' in settingsCall.structuredContent);
     assert.ok(Array.isArray(settingsCall.structuredContent.launcherScan.sources));
@@ -213,4 +224,12 @@ test('install-plugin.mjs --standalone bundles bridge runtime and clears HI_GEMIN
   } finally {
     fs.rmSync(tmpPluginDir, { recursive: true, force: true });
   }
+});
+
+test('mcp-app client tracks manual launcher card toggles on summary click and updates summary suffix on toggle', () => {
+  const clientSrc = fs.readFileSync(path.resolve(__dirname, '../mcp-app/client.mjs'), 'utf8');
+  assert.equal(clientSrc.includes('launcherCardProgrammatic'), false, 'must not rely on fragile setTimeout toggle suppression flag');
+  assert.match(clientSrc, /launcherSummary\.addEventListener\('click',\s*\(\)\s*=>\s*\{[\s\S]*?launcherCardUserToggled = true;[\s\S]*?launcherCardUserOpen = !launcherDetails\.open;/);
+  assert.match(clientSrc, /launcherDetails\.addEventListener\('toggle',\s*\(\)\s*=>\s*\{[\s\S]*?updateLauncherSummaryMeta\(\);/);
+  assert.ok(clientSrc.includes("const actionSuffix = isOpen ? '点击收起' : '点击展开修改或还原';"));
 });

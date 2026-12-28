@@ -14,6 +14,7 @@ let pendingUrl = '';
 let autoOpened = false;
 let currentState = null;
 let pinnedConversationId = '';
+let lastFocusRefreshAt = 0;
 
 function applyThemeContext(ctx) {
   if (!ctx) return;
@@ -136,6 +137,19 @@ function renderState(state, { preserveInput = false } = {}) {
   if (urlInput && !preserveInput && document.activeElement !== urlInput) {
     urlInput.value = isBound ? binding.url : '';
   }
+
+  const a11yBar = $('a11y-alert-bar');
+  const a11y = state.accessibility || (status && status.accessibility) || null;
+  if (a11yBar) {
+    const showA11yAlert = Boolean(
+      !isWaitingModeA
+      && status.modeAReachable
+      && a11y
+      && a11y.supported
+      && !a11y.trusted
+    );
+    a11yBar.hidden = !showA11yAlert;
+  }
 }
 
 async function callAppTool(name, args = {}) {
@@ -165,9 +179,11 @@ async function openInSidePaneBrowser(url) {
 }
 
 async function refreshState(opts) {
+  const forceRefresh = Boolean(opts && opts.forceRefresh);
   const state = await callAppTool('bridge_get_state', {
     scope: 'session',
     conversationId: pinnedConversationId || undefined,
+    ...(forceRefresh ? { forceRefresh: true } : {}),
   });
   if (state) renderState(state, opts);
   return state;
@@ -340,15 +356,21 @@ async function launchModeBEmergency() {
   }
 }
 
+function formatWaitingModeAMessage(lr, state) {
+  const hint = state && state.launcherHint;
+  const port = (lr && lr.modeAPort) || (hint && hint.debugPort) || 19222;
+  if (hint && hint.injected) {
+    return `启动器（${hint.launcherName || '桌面启动器'}）已写入 ${port} 端口参数，请按 ⌘Q 完全退出当前 Antigravity，再从桌面双击启动器重新打开。`;
+  }
+  return (lr && lr.message) || `当前未开启内置协同端口 (${port})，请前往左侧 Plugins -> Hi Gemini 一键启用桌面启动器并重启反重力。`;
+}
+
 function handleIncomingData(data) {
   if (!data || typeof data !== 'object') return;
   renderState(data);
   const lr = data.autoLaunchResult;
   if (lr && lr.waitingModeA) {
-    setMessage(
-      lr.message || `当前未开启内置协同端口 (${lr.modeAPort || 19222})，请前往左侧 Plugins -> Hi Gemini 一键启用桌面启动器并重启反重力。`,
-      'warn'
-    );
+    setMessage(formatWaitingModeAMessage(lr, data), 'warn');
     return;
   }
   if (lr && lr.ok && lr.autoOpenBrowser) {
@@ -373,10 +395,45 @@ $('btn-unbind').addEventListener('click', handleUnbind);
 
 $('btn-refresh').addEventListener('click', async () => {
   try {
-    await refreshState();
+    await refreshState({ forceRefresh: true });
   } catch (err) {
     setMessage(`❌ 刷新失败：${err.message || err}`, 'err');
   }
+});
+
+const launcherA11yBtn = $('btn-launcher-a11y');
+if (launcherA11yBtn) {
+  launcherA11yBtn.addEventListener('click', async () => {
+    const oldText = launcherA11yBtn.textContent;
+    launcherA11yBtn.disabled = true;
+    launcherA11yBtn.textContent = '打开设置…';
+    try {
+      const res = await callAppTool('bridge_request_accessibility', {});
+      await refreshState({ forceRefresh: true });
+      setMessage(
+        res && res.trusted
+          ? '✅ macOS 辅助功能权限已就绪！'
+          : '🔑 已打开「系统设置 → 隐私与安全性 → 辅助功能」，勾选 Antigravity 后切回将自动检测。',
+        res && res.trusted ? 'ok' : 'warn'
+      );
+    } catch (err) {
+      setMessage(`❌ 唤起授权失败：${err.message || err}`, 'err');
+    } finally {
+      launcherA11yBtn.disabled = false;
+      launcherA11yBtn.textContent = oldText;
+    }
+  });
+}
+
+const triggerLauncherFocusRefresh = () => {
+  const now = Date.now();
+  if (now - lastFocusRefreshAt < 1500) return;
+  lastFocusRefreshAt = now;
+  refreshState({ forceRefresh: true }).catch(() => {});
+};
+window.addEventListener('focus', triggerLauncherFocusRefresh);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') triggerLauncherFocusRefresh();
 });
 
 // Register handlers BEFORE connect() so no initial notification is missed

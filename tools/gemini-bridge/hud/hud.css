@@ -561,6 +561,124 @@
   cursor: wait;
 }
 
+.ag-subpill-auth {
+  appearance: none;
+  border: none;
+  background: #d97706;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ag-subpill-auth[hidden] {
+  display: none;
+}
+
+.ag-subpill-auth:hover {
+  background: #b45309;
+}
+
+/* Touchpoint 1: Pill-bar permanent accessibility warning badge */
+.ag-a11y-pill-badge {
+  appearance: none;
+  border: 1px solid rgba(217, 119, 6, 0.55);
+  background: #d97706;
+  color: #ffffff;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.ag-a11y-pill-badge[hidden] {
+  display: none;
+}
+
+.ag-a11y-pill-badge:hover {
+  background: #b45309;
+}
+
+/* Touchpoint 2: Drawer non-dismissible accessibility warning banner */
+.ag-a11y-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 10px;
+  margin-bottom: 6px;
+  border-radius: 9px;
+  background: var(--ag-amber-bg);
+  border: 1px solid var(--ag-amber-border);
+  color: var(--ag-amber-fg);
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.ag-a11y-banner[hidden] {
+  display: none;
+}
+
+.ag-a11y-banner-text {
+  flex: 1;
+  min-width: 180px;
+}
+
+.ag-a11y-banner-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.ag-a11y-auth-btn,
+.ag-a11y-recheck-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 11px;
+  font-weight: 700;
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.ag-a11y-auth-btn {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.ag-a11y-auth-btn:hover {
+  background: #b45309;
+}
+
+.ag-a11y-recheck-btn {
+  background: transparent;
+  color: inherit;
+  border-color: currentColor;
+  opacity: 0.9;
+}
+
+.ag-a11y-recheck-btn:hover {
+  opacity: 1;
+  background: var(--ag-surface-hover);
+}
+
 .ag-subpill-dismiss {
   appearance: none;
   border: none;
@@ -2231,6 +2349,15 @@
 
 .ag-send-btn:hover:not(:disabled) {
   background: var(--ag-accent-hover);
+}
+
+.ag-send-btn[data-degraded="true"] {
+  background: #d97706;
+  color: #ffffff;
+}
+
+.ag-send-btn[data-degraded="true"]:hover:not(:disabled) {
+  background: #b45309;
 }
 
 .ag-send-btn:disabled {

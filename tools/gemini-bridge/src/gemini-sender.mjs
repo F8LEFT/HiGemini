@@ -1721,6 +1721,12 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     perFile: [],
   };
 
+  let accessibilityDenied = Boolean(
+    initialClickDiagnostics
+    && !initialClickDiagnostics.ok
+    && initialClickDiagnostics.reason === 'accessibility_denied'
+  );
+
   if (
     initialClickDiagnostics
     && !initialClickDiagnostics.ok
@@ -1732,6 +1738,7 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
       pastedCount: 0,
       remainingEntries: [...fileEntries],
       blocked: true,
+      accessibilityDenied,
       diagnostics,
     };
   }
@@ -1779,6 +1786,7 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
           !focusState.clickRes?.ok
           && (focusState.clickRes?.reason === 'accessibility_denied' || focusState.clickRes?.reason === 'not_frontmost')
         ) {
+          if (focusState.clickRes?.reason === 'accessibility_denied') accessibilityDenied = true;
           remainingEntries.push(...fileEntries.slice(i));
           blocked = true;
           break;
@@ -1798,6 +1806,9 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     if (copiedFile) {
       const pasteRes = await Promise.resolve(triggerOsPasteShortcutFn({ allowedApps })).catch(() => ({ ok: false }));
       if (!pasteRes?.ok) {
+        if (pasteRes?.reason === 'accessibility_denied' || pasteRes?.needsAccessibilityPermission === true) {
+          accessibilityDenied = true;
+        }
         remainingEntries.push(...fileEntries.slice(i));
         blocked = true;
         break;
@@ -1821,6 +1832,7 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
           const refocusState = await focusForOsPaste();
           if (refocusState.usedOsClick && !refocusState.clickRes?.ok) {
             if (refocusState.clickRes?.reason === 'accessibility_denied' || refocusState.clickRes?.reason === 'not_frontmost') {
+              if (refocusState.clickRes?.reason === 'accessibility_denied') accessibilityDenied = true;
               remainingEntries.push(...fileEntries.slice(i));
               blocked = true;
               break;
@@ -1831,6 +1843,9 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
         }
         const pasteRes = await Promise.resolve(triggerOsPasteShortcutFn({ allowedApps })).catch(() => ({ ok: false }));
         if (!pasteRes?.ok) {
+          if (pasteRes?.reason === 'accessibility_denied' || pasteRes?.needsAccessibilityPermission === true) {
+            accessibilityDenied = true;
+          }
           remainingEntries.push(...fileEntries.slice(i));
           blocked = true;
           break;
@@ -1864,6 +1879,7 @@ async function uploadViaOsClipboardPaste(page, inputLocator, params = {}) {
     pastedCount: diagnostics.pastedViaFileUrl + diagnostics.pastedViaImagePng,
     remainingEntries,
     blocked,
+    accessibilityDenied,
     diagnostics,
   };
 }
@@ -2018,6 +2034,7 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
 
   let channel = '';
   let osPasteDiagnostics = null;
+  let accessibilityDenied = false;
   if (preferZeroClickUpload) {
     // Fill-only mode: eliminate synthetic Playwright CDP mouse clicks to avoid tripping BotGuard
     let usedOsChannel = '';
@@ -2045,6 +2062,7 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
       });
       usedOsChannel = osRes.channel || '';
       osPasteDiagnostics = osRes.diagnostics || null;
+      accessibilityDenied = Boolean(osRes.accessibilityDenied);
       remainingEntries = osRes.remainingEntries;
     }
 
@@ -2144,7 +2162,7 @@ async function uploadFilesUnified(page, inputLocator, workspaceRoot, attachments
     pollIntervalMs,
   });
   networkMonitor?.markPhase('uploadSettledAt', { uploadChannel: channel });
-  return { count: allFilePaths.length, settled: settleRes.settled, channel, osPasteDiagnostics };
+  return { count: allFilePaths.length, settled: settleRes.settled, channel, accessibilityDenied, osPasteDiagnostics };
 }
 
 async function isToolControlActive(locator) {
@@ -3177,6 +3195,13 @@ export async function sendToGemini(page, payload, deps) {
       }
     }
 
+    const accessibilityUntrusted = Boolean(
+      initialComposerClick?.reason === 'accessibility_denied'
+      || uploadResult.accessibilityDenied
+      || (osInteractionEnabled && platform === 'darwin' && deps.accessibilityTrusted === false)
+    );
+    const degradedReason = accessibilityUntrusted ? 'accessibility_untrusted' : '';
+
     const { lastSendNetworkPath } = getGlobalBridgePaths();
     writeSendDebugSnapshot(workspaceRoot, {
       ...debugSnapshot,
@@ -3186,6 +3211,7 @@ export async function sendToGemini(page, payload, deps) {
       textInsertMethod,
       uploadChannel: uploadResult.channel,
       uploadSettled: uploadResult.settled,
+      ...(accessibilityUntrusted ? { accessibilityTrusted: false, degradedReason } : {}),
       ...(uploadResult.osPasteDiagnostics ? { osPasteDiagnostics: uploadResult.osPasteDiagnostics } : {}),
       pendingUploadsAtSendClick,
       networkDebugEnabled: enableNetworkDebugLog,
@@ -3229,6 +3255,7 @@ export async function sendToGemini(page, payload, deps) {
       attachmentCount: uploadResult.count,
       responseBaselineCount: responseBaseline?.supported ? responseBaseline.responseCount : null,
       interruptedActiveGeneration: Boolean(interruptResult?.interrupted),
+      ...(accessibilityUntrusted ? { accessibilityTrusted: false, degradedReason } : {}),
       message,
     };
   } catch (err) {

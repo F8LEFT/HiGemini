@@ -26,3 +26,4 @@
 | **004** | `Free-Chat Default & On-Demand Preset Templates` | 默认未选中自由提问态（`intentModeId = 'none'`）、4 预设改为按需点选/发后复位模板、提示词条件化清单与 `layerOrder` 单模块收敛护栏、`Spec模板` 取消默认强挂 | **已完成（含单测与 Mode A 实机验证）** |
 | **005** | `Generation Watchdog Sub-Pill & Interrupt-Retry` | 单标签页只读 DOM 首字/卡蓝点监控副胶囊（5 段状态机：4s 静默/常规/20s 预警/执行锁/异常留存恢复）、守护进程原生可信中断与三条件稳态重发、`enableNetworkDebugLog` 默认关闭（仅 debug 落盘） | **已完成（含单测与 Mode A 实机验证）** |
 | **006** | `Partner Skill Cold-Start & Lifecycle` | `.agents/sdd-manifest.json` 可选 `partnerSkill` 扩展、非 SDD 全局 `workspacePrefs` 映射、新会话首轮可开关 `@<skill>` 自动唤醒与防重、预设宪章包自动减负、HUD 四段第一人称 Skill 生命周期预填与 `repo-bootstrap-<ts>.md` 零污染概览 | **已完成（含 L4 宪章/守卫扩展、单测、插件同步与 Mode A 实机验证）** |
+| **007** | `Dual-Step Onboarding & Accessibility Guard` | 全局控制台/跳板双步准备向导（`19222` 已注入待 `⌘Q` 重启态与全绿自动折叠）+ macOS TCC 辅助功能权限无状态探测与一键唤起设置 + HUD 四触点不可关闭强警示、兼容填入 `7s` Toast 与 `#ag-gen-subpill` 拒答归因 | **已完成（含单测、MCP App 重打包、插件同步与 Mode A 守护进程重启验证）** |

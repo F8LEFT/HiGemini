@@ -118,9 +118,14 @@
   const harvestBtn = $('ag-harvest-btn');
   const minimizeBtn = $('ag-minimize-btn');
   const orbBtn = $('ag-orb-btn');
+  const a11yPillBadge = $('ag-a11y-pill-badge');
+  const a11yBanner = $('ag-a11y-banner');
+  const a11yAuthBtn = $('ag-a11y-auth-btn');
+  const a11yRecheckBtn = $('ag-a11y-recheck-btn');
   const genSubpill = $('ag-gen-subpill');
   const subpillStatus = $('ag-subpill-status');
   const subpillSep = $('ag-subpill-sep');
+  const subpillAuth = $('ag-subpill-auth');
   const subpillAction = $('ag-subpill-action');
   const subpillDismiss = $('ag-subpill-dismiss');
   const toastEl = $('ag-toast');
@@ -300,9 +305,12 @@
     turnPickerError: '',
     previewOpen: false,
     lightboxOpen: false,
+    accessibility: { supported: false, trusted: true },
     busy: false,
     busyKind: '',
   };
+
+  let lastA11yRecheckAt = 0;
 
   const expandedTurnIds = new Set();
   const dismissedBundleKeys = new Set();
@@ -438,12 +446,20 @@
     }
   }
 
+  function isAccessibilityUntrusted() {
+    return Boolean(state.accessibility && state.accessibility.supported && !state.accessibility.trusted);
+  }
+
+  function normalSendLabel() {
+    return isAccessibilityUntrusted() ? '⚠️ 兼容填入' : '✨ 填入';
+  }
+
   function scheduleButtonRestore(delayMs = 2500) {
     if (buttonResetTimer) clearTimeout(buttonResetTimer);
     buttonResetTimer = setTimeout(() => {
       if (!state.busy) {
         harvestBtn.textContent = normalHarvestLabel();
-        sendLabel.textContent = '✨ 填入';
+        sendLabel.textContent = normalSendLabel();
       }
     }, delayMs);
   }
@@ -579,6 +595,12 @@
         state.sentBundleKeys = next.sddStatus.sentBundleKeys.slice();
       }
     }
+    if (next.accessibility && typeof next.accessibility === 'object') {
+      state.accessibility = {
+        supported: Boolean(next.accessibility.supported),
+        trusted: Boolean(next.accessibility.trusted),
+      };
+    }
     const sessionChanged = Boolean(
       (prevConvId && state.conversationId && prevConvId !== state.conversationId)
       || (prevChatId && state.boundChatId !== prevChatId)
@@ -621,6 +643,7 @@
     syncContextControls();
     renderStatusBadge();
     renderPartnerSkillUi();
+    renderAccessibilityGuardUi();
     syncPresetBundlesForMode(state.intentModeId);
     if (state.wsPopoverOpen) {
       renderSddWorkspaceHeader();
@@ -2307,6 +2330,67 @@
     }
   }
 
+  const DEGRADED_A11Y_TOAST = '⚠️ 本次走兼容模式填入（未开辅助权限）；若发送后被拒答或丢附件，请点抽屉「一键去授权」开启。';
+
+  function renderAccessibilityGuardUi() {
+    const untrusted = isAccessibilityUntrusted();
+    if (a11yPillBadge) a11yPillBadge.hidden = !untrusted;
+    if (a11yBanner) a11yBanner.hidden = !untrusted;
+    if (sendBtn) {
+      sendBtn.setAttribute('data-degraded', String(untrusted));
+      sendBtn.title = untrusted
+        ? '未授权 macOS 辅助功能权限：当前走兼容模式填充，极易触发 Gemini 拒答或漏传附件'
+        : '将组装后的提示词与附件填入 Gemini 输入框（⌘↵）';
+    }
+    if (!state.busy && sendLabel) {
+      sendLabel.textContent = normalSendLabel();
+    }
+    renderSubpill();
+  }
+
+  async function refreshAccessibilityState(showFeedback = false) {
+    const now = Date.now();
+    if (!showFeedback && (now - lastA11yRecheckAt < 1200 || state.busy)) return;
+    lastA11yRecheckAt = now;
+    try {
+      const res = await rpc('getState', {
+        pageUrl: location.href,
+        forceRefreshAccessibility: true,
+      });
+      if (res) applyServerState(res);
+      if (showFeedback) {
+        if (isAccessibilityUntrusted()) {
+          showToast('🔴 仍未检测到辅助功能权限。若列表开关已开，请先关再开刷新签名。', 'warn', 6500);
+        } else {
+          showToast('✅ macOS 辅助功能权限已就绪！', 'success', 3500);
+        }
+      }
+    } catch (err) {
+      if (showFeedback) showToast(`检测失败: ${err.message || err}`, 'error', 4500);
+    }
+  }
+
+  async function handleRequestAccessibility() {
+    try {
+      const res = await rpc('requestAccessibility', { pageUrl: location.href });
+      if (res && res.state) applyServerState(res.state);
+      else if (res && res.accessibility) {
+        state.accessibility = {
+          supported: Boolean(res.accessibility.supported),
+          trusted: Boolean(res.accessibility.trusted),
+        };
+        renderAccessibilityGuardUi();
+      }
+      if (res && res.trusted) {
+        showToast('✅ macOS 辅助功能权限已就绪！', 'success', 3500);
+      } else {
+        showToast('🔑 已打开「系统设置 → 隐私与安全性 → 辅助功能」，勾选 Antigravity 后切回本页将自动生效（若已开请先关再开）。', 'warn', 8000);
+      }
+    } catch (err) {
+      showToast(`唤起辅助权限设置失败: ${err.message || err}`, 'error', 5500);
+    }
+  }
+
   async function handleSend() {
     if (state.busy) return;
     const text = promptInput.value.trim();
@@ -2431,6 +2515,7 @@
         const fillText = typeof res.promptText === 'string' ? res.promptText : '';
         const summary = res.filledSummary ? `（${res.filledSummary}）` : '';
         const warn = res.warnSuffix || '';
+        const isDegradedFill = Boolean(res.degradedReason === 'accessibility_untrusted' || isAccessibilityUntrusted());
         if (fillText.trim().length > 0) {
           const pasteOutcome = await pasteIntoGeminiComposerViaOs({
             expectedText: fillText,
@@ -2438,13 +2523,18 @@
             warn,
             fallbackMessage: res.message,
             textInsertMethod: res.textInsertMethod,
+            degradedReason: res.degradedReason || '',
           });
           sendLabel.textContent = pasteOutcome.pasted ? '✅ 已填充' : '📋 已复制';
           showToast(pasteOutcome.toast, pasteOutcome.kind, pasteOutcome.duration);
         } else {
           if (!isGeminiComposerFocused()) focusGeminiComposerDom();
           sendLabel.textContent = '✅ 已填充';
-          showToast(res.message || `✅ 已上传至 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
+          if (isDegradedFill) {
+            showToast(DEGRADED_A11Y_TOAST, 'warn', 7000);
+          } else {
+            showToast(res.message || `✅ 已上传至 Gemini 输入框${summary}${warn}，请按 Enter 发送`, 'success', 4500);
+          }
         }
       } else {
         sendLabel.textContent = '✅ 已发送';
@@ -2612,15 +2702,19 @@
     const warn = String(opts.warn || '');
     const fallbackMessage = String(opts.fallbackMessage || '');
     const textInsertMethod = String(opts.textInsertMethod || 'clipboard_only');
+    const degradedReason = String(opts.degradedReason || '');
+    const degradedA11yFromSend = degradedReason === 'accessibility_untrusted' || isAccessibilityUntrusted();
 
     if (textInsertMethod !== 'clipboard_only') {
       focusGeminiComposerDom();
       return {
         pasted: true,
         alreadyInserted: true,
-        toast: fallbackMessage || `✅ 已填充至 Gemini 输入框${summary}${warn}，请按 Enter 发送`,
-        kind: 'success',
-        duration: 4500,
+        toast: degradedA11yFromSend
+          ? DEGRADED_A11Y_TOAST
+          : (fallbackMessage || `✅ 已填充至 Gemini 输入框${summary}${warn}，请按 Enter 发送`),
+        kind: degradedA11YFromSend ? 'warn' : 'success',
+        duration: degradedA11YFromSend ? 7000 : 4500,
       };
     }
 
@@ -2699,12 +2793,14 @@
     }
 
     if (osRes && osRes.reason === 'accessibility_denied') {
+      state.accessibility = { supported: true, trusted: false };
+      renderAccessibilityGuardUi();
       return {
         pasted: false,
         reason: 'accessibility_denied',
-        toast: `✅ 提示词已复制并聚焦输入框${summary}${warn}，请按 ⌘V + Enter（在「系统设置 → 隐私与安全性 → 辅助功能」勾选 Antigravity 后可自动粘贴）`,
+        toast: DEGRADED_A11Y_TOAST,
         kind: 'warn',
-        duration: 7500,
+        duration: 7000,
       };
     }
 
@@ -2731,9 +2827,11 @@
     return {
       pasted: false,
       reason: (osRes && osRes.reason) || 'fallback',
-      toast: fallbackMessage || `✅ 提示词已复制并聚焦输入框${summary}${warn}，请按 ⌘V + Enter 发送`,
-      kind: 'success',
-      duration: 5500,
+      toast: degradedA11yFromSend
+        ? DEGRADED_A11Y_TOAST
+        : (fallbackMessage || `✅ 提示词已复制并聚焦输入框${summary}${warn}，请按 ⌘V + Enter 发送`),
+      kind: degradedA11yFromSend ? 'warn' : 'success',
+      duration: degradedA11yFromSend ? 7000 : 5500,
     };
   }
 
@@ -2786,16 +2884,21 @@
     if (!visible) return;
 
     const elapsedSec = Math.max(0, Math.floor((Date.now() - watchdog.startedAt) / 1000));
+    const a11yUntrusted = isAccessibilityUntrusted();
     if (stage === 'generating') {
       subpillStatus.textContent = `⏳ 生成中 ${elapsedSec}s`;
       if (subpillSep) subpillSep.hidden = false;
+      if (subpillAuth) subpillAuth.hidden = true;
       subpillAction.hidden = false;
       subpillAction.disabled = state.busy;
       subpillAction.textContent = '⏹ 中断重发';
       if (subpillDismiss) subpillDismiss.hidden = true;
     } else if (stage === 'warning') {
-      subpillStatus.textContent = `⚠️ 等待首字 ${elapsedSec}s`;
+      subpillStatus.textContent = a11yUntrusted
+        ? `⚠️ 等待首字 ${elapsedSec}s · 疑似缺辅助权限触发风控`
+        : `⚠️ 等待首字 ${elapsedSec}s`;
       if (subpillSep) subpillSep.hidden = false;
+      if (subpillAuth) subpillAuth.hidden = !a11yUntrusted;
       subpillAction.hidden = false;
       subpillAction.disabled = state.busy;
       subpillAction.textContent = '⏹ 中断并裸问重发';
@@ -2803,12 +2906,16 @@
     } else if (stage === 'retrying') {
       subpillStatus.textContent = '🔄 正在中断并重新发送…';
       if (subpillSep) subpillSep.hidden = true;
+      if (subpillAuth) subpillAuth.hidden = true;
       subpillAction.hidden = true;
       subpillAction.disabled = true;
       if (subpillDismiss) subpillDismiss.hidden = true;
     } else if (stage === 'recovery') {
-      subpillStatus.textContent = '⚠️ 未正常回复';
+      subpillStatus.textContent = a11yUntrusted
+        ? '⚠️ 疑似缺辅助权限触发风控 · 先点此授权再重发'
+        : '⚠️ 未正常回复';
       if (subpillSep) subpillSep.hidden = false;
+      if (subpillAuth) subpillAuth.hidden = !a11yUntrusted;
       subpillAction.hidden = false;
       subpillAction.disabled = state.busy;
       subpillAction.textContent = '↺ 裸问重发';
@@ -2945,6 +3052,7 @@
           warn: '',
           fallbackMessage: res.message,
           textInsertMethod: res.textInsertMethod,
+          degradedReason: res.degradedReason || '',
         });
         showToast(pasteOutcome.toast, pasteOutcome.kind, pasteOutcome.duration);
       } else {
@@ -3052,6 +3160,20 @@
   });
 
   harvestBtn.addEventListener('click', handleHarvest);
+  if (a11yPillBadge) {
+    a11yPillBadge.addEventListener('click', () => {
+      setExpanded(true);
+    });
+  }
+  if (a11yAuthBtn) {
+    a11yAuthBtn.addEventListener('click', handleRequestAccessibility);
+  }
+  if (a11yRecheckBtn) {
+    a11yRecheckBtn.addEventListener('click', () => refreshAccessibilityState(true));
+  }
+  if (subpillAuth) {
+    subpillAuth.addEventListener('click', handleRequestAccessibility);
+  }
   if (subpillAction) {
     subpillAction.addEventListener('click', () => {
       const shouldInterrupt = watchdog.stage === 'generating' || watchdog.stage === 'warning';
@@ -3489,7 +3611,15 @@
   if (workspacePopover) {
     workspacePopover.addEventListener('scroll', hidePathTooltip, { passive: true });
   }
-  document.addEventListener('visibilitychange', syncClipboardWatcher);
+  document.addEventListener('visibilitychange', () => {
+    syncClipboardWatcher();
+    if (document.visibilityState === 'visible') {
+      refreshAccessibilityState(false);
+    }
+  });
+  window.addEventListener('focus', () => {
+    refreshAccessibilityState(false);
+  });
   window.addEventListener('scroll', () => {
     hideHoverPreview();
     hidePathTooltip();
@@ -3533,6 +3663,7 @@
   syncDensityButton();
   syncContextControls();
   syncHarvestButton();
+  renderAccessibilityGuardUi();
   renderSubpill();
   if (payload.initialState) applyServerState(payload.initialState);
   rpc('getState', { pageUrl: location.href })

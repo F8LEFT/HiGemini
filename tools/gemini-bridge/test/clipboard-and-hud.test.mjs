@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot, triggerOsClickAt, triggerOsKeyCode, triggerOsMoveTo, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile } from '../src/clipboard-helper.mjs';
+import { checkAccessibilityPermission, checkNewClipboardImage, computeSha256, forceReadClipboardImage, readClipboardSnapshot, requestAccessibilityPermission, triggerOsClickAt, triggerOsKeyCode, triggerOsMoveTo, triggerOsPasteShortcut, writeClipboardFilePaths, writeClipboardImageFile } from '../src/clipboard-helper.mjs';
 import { parseHtmlToAst } from '../src/hud-injector.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -901,4 +901,86 @@ test('hud.js defines isGeminiComposerFocused and skips redundant clickPoint when
   assert.ok(body.includes('const alreadyFocused = isGeminiComposerFocused();'), 'must check composer focus before OS paste');
   assert.ok(body.includes('const usedClickPoint = alreadyFocused ? null : clickPoint;'), 'must omit clickPoint when already focused');
   assert.ok(body.includes('if (alreadyFocused && clickPoint)'), 'must support one-shot clickPoint retry when focused paste fails verification');
+});
+
+test('checkAccessibilityPermission and requestAccessibilityPermission handle platform branches and TCC calls', async () => {
+  // Non-darwin platforms must not invoke osascript or open
+  for (const plat of ['linux', 'win32']) {
+    let called = false;
+    const execFile = async () => { called = true; return { stdout: 'true\n' }; };
+    assert.deepEqual(await checkAccessibilityPermission({ platform: plat, execFile }), { supported: false, trusted: false });
+    assert.deepEqual(await requestAccessibilityPermission({ platform: plat, execFile }), { supported: false, trusted: false, openedSettings: false });
+    assert.equal(called, false);
+  }
+
+  // Darwin trusted=true & trusted=false & error handling
+  assert.deepEqual(
+    await checkAccessibilityPermission({
+      platform: 'darwin',
+      execFile: async (cmd, args) => {
+        assert.equal(cmd, 'osascript');
+        assert.ok(args[3].includes('AXIsProcessTrusted'));
+        return { stdout: 'true\n' };
+      },
+    }),
+    { supported: true, trusted: true }
+  );
+  assert.deepEqual(
+    await checkAccessibilityPermission({ platform: 'darwin', execFile: async () => ({ stdout: 'false\n' }) }),
+    { supported: true, trusted: false }
+  );
+  assert.deepEqual(
+    await checkAccessibilityPermission({ platform: 'darwin', execFile: async () => { throw new Error('boom'); } }),
+    { supported: true, trusted: false }
+  );
+
+  // requestAccessibilityPermission calls AXIsProcessTrustedWithOptions(true) and opens System Settings
+  const calls = [];
+  const reqRes = await requestAccessibilityPermission({
+    platform: 'darwin',
+    execFile: async (cmd, args) => {
+      calls.push({ cmd, args });
+      if (cmd === 'osascript') {
+        assert.ok(args[3].includes('AXIsProcessTrustedWithOptions'));
+        assert.ok(args[3].includes('kAXTrustedCheckOptionPrompt'));
+        return { stdout: 'false\n' };
+      }
+      return { stdout: '' };
+    },
+  });
+  assert.deepEqual(reqRes, { supported: true, trusted: false, openedSettings: true });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].cmd, 'open');
+  assert.ok(calls[1].args[0].includes('Privacy_Accessibility'));
+});
+
+test('hud.html and hud.js implement four-touchpoint non-dismissible accessibility guard', () => {
+  const html = fs.readFileSync(path.join(HUD_DIR, 'hud.html'), 'utf8');
+  const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
+
+  // Touchpoint 1: pill-bar badge
+  assert.ok(html.includes('id="ag-a11y-pill-badge"'), 'hud.html must include pill-bar accessibility badge');
+  assert.ok(html.includes('⚠️ 缺辅助权限'), 'badge must label missing accessibility permission');
+
+  // Touchpoint 2: non-dismissible drawer banner + degraded button label
+  assert.ok(html.includes('id="ag-a11y-banner"'), 'hud.html must include drawer accessibility banner');
+  assert.ok(html.includes('id="ag-a11y-auth-btn"'), 'banner must include one-click authorize button');
+  assert.ok(html.includes('id="ag-a11y-recheck-btn"'), 'banner must include recheck button');
+  const bannerBlock = html.match(/<div class="ag-a11y-banner"[\s\S]*?<\/div>\s*\n\s*<!-- 第 2 层/);
+  assert.ok(bannerBlock, 'banner block missing');
+  assert.equal(/close|dismiss|忽略|不再提示/i.test(bannerBlock[0]), false, 'banner must NOT offer dismiss/ignore button');
+  assert.ok(js.includes("'⚠️ 兼容填入'"), 'hud.js must switch send label to degraded warning when untrusted');
+
+  // Touchpoint 3: 7s warning toast on degraded fills
+  assert.ok(js.includes('DEGRADED_A11Y_TOAST') && js.includes('7000'), 'hud.js must show 7000ms warning toast on degraded fill');
+  assert.ok(js.includes("degradedReason === 'accessibility_untrusted'"), 'hud.js must check accessibility_untrusted degradation');
+
+  // Touchpoint 4: subpill attribution & auth button
+  assert.ok(html.includes('id="ag-subpill-auth"'), 'hud.html must include subpill quick authorize button');
+  assert.ok(js.includes('疑似缺辅助权限触发风控'), 'hud.js subpill must attribute warning/recovery to missing accessibility');
+
+  // Auto-recheck on visibilitychange & focus
+  assert.ok(js.includes('forceRefreshAccessibility: true'), 'hud.js must force-refresh accessibility on recheck/focus');
+  assert.ok(js.includes("window.addEventListener('focus'"), 'hud.js must recheck accessibility on window focus');
+  assert.ok(js.includes('handleRequestAccessibility'), 'hud.js must define handleRequestAccessibility');
 });

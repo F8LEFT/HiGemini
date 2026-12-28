@@ -36,7 +36,7 @@ import {
   resolveModeAndConnect,
 } from './mode-resolver.mjs';
 import { tileWindows } from './window-tiler.mjs';
-import { readClipboardSnapshot, triggerOsPasteShortcut } from './clipboard-helper.mjs';
+import { checkAccessibilityPermission, readClipboardSnapshot, requestAccessibilityPermission, triggerOsPasteShortcut } from './clipboard-helper.mjs';
 import { formatTurnsForPrompt, listRecentTurnCandidates, readRecentTurns } from './transcript-parser.mjs';
 import { ensureHudOnPage, isHudMounted, loadHudBundle, pushProgress, pushStateUpdate } from './hud-injector.mjs';
 import { navigateToNewGeminiChat, sendToGemini } from './gemini-sender.mjs';
@@ -285,7 +285,7 @@ function buildHudSddSummary(targetWsRoot, sentBundleKeys = [], preloaded = null)
   };
 }
 
-function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, explicitUrl = '', openPages = []) {
+function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, explicitUrl = '', openPages = [], accessibility = null) {
   const liveHint = getLiveAntigravityConversation(runtime);
   const resolved = resolveSessionForPage(defaultWorkspaceRoot, page, explicitUrl, openPages, liveHint);
   const targetWsRoot = resolved.workspaceRoot || defaultWorkspaceRoot;
@@ -330,6 +330,7 @@ function buildHudState(defaultWorkspaceRoot, runtime, config, page = null, expli
     defaultTurns: config.transcript?.defaultTurns ?? 3,
     minTurns: config.transcript?.minTurns ?? 0,
     maxTurns: config.transcript?.maxTurns ?? 10,
+    accessibility: accessibility || (process.platform === 'darwin' ? { supported: true, trusted: false } : { supported: false, trusted: false }),
   };
 }
 
@@ -423,8 +424,18 @@ export async function startBridge(options = {}) {
     isBrowserConnected()
       ? collectBrowserPages(runtime.browser).filter((p) => !p.isClosed() && isGeminiUrl(p.url()))
       : [];
+  let cachedAccessibility = process.platform === 'darwin'
+    ? { supported: true, trusted: false }
+    : { supported: false, trusted: false };
+  const refreshAccessibility = async (forceRefresh = false) => {
+    const next = await checkAccessibilityPermission({ forceRefresh });
+    cachedAccessibility = { supported: Boolean(next.supported), trusted: Boolean(next.trusted) };
+    return cachedAccessibility;
+  };
+  await refreshAccessibility(true);
+
   const getInitialState = (page = null, explicitUrl = '') =>
-    buildHudState(workspaceRoot, runtime, config, page, explicitUrl, getOpenGeminiPages());
+    buildHudState(workspaceRoot, runtime, config, page, explicitUrl, getOpenGeminiPages(), { ...cachedAccessibility });
   const manualNewChatPages = new WeakSet();
   const autoRoutedPages = new WeakSet();
   const lastPushedStateJson = new WeakMap();
@@ -483,7 +494,22 @@ export async function startBridge(options = {}) {
   );
 
   const handlers = {
-    getState: async ({ page, data }) => getInitialState(page, data?.pageUrl || ''),
+    getState: async ({ page, data }) => {
+      await refreshAccessibility(Boolean(data?.forceRefreshAccessibility));
+      return getInitialState(page, data?.pageUrl || '');
+    },
+
+    requestAccessibility: async ({ page }) => {
+      const res = await requestAccessibilityPermission();
+      cachedAccessibility = { supported: Boolean(res.supported), trusted: Boolean(res.trusted) };
+      await broadcastState(true);
+      return {
+        ok: true,
+        ...res,
+        accessibility: { ...cachedAccessibility },
+        state: getInitialState(page),
+      };
+    },
 
     selectSession: async ({ page, data }) => {
       const targetId = typeof data?.conversationId === 'string' ? data.conversationId.trim() : '';
@@ -608,11 +634,19 @@ export async function startBridge(options = {}) {
       const clickPoint = rawPoint && Number.isFinite(Number(rawPoint.x)) && Number.isFinite(Number(rawPoint.y))
         ? { x: Number(rawPoint.x), y: Number(rawPoint.y) }
         : null;
-      return triggerOsPasteShortcut({
+      const pasteRes = await triggerOsPasteShortcut({
         allowedApps: resolveAllowedOsPasteApps(),
         clickPoint,
         selectAllBeforePaste: Boolean(data?.selectAllBeforePaste),
       });
+      if (pasteRes?.reason === 'accessibility_denied' || pasteRes?.needsAccessibilityPermission === true) {
+        cachedAccessibility = { supported: true, trusted: false };
+        broadcastState(true).catch(() => {});
+      } else if (pasteRes?.ok && cachedAccessibility.supported && !cachedAccessibility.trusted) {
+        cachedAccessibility = { supported: true, trusted: true };
+        broadcastState(true).catch(() => {});
+      }
+      return pasteRes;
     },
 
     getSddStatus: async ({ page, data }) => {
@@ -782,10 +816,14 @@ export async function startBridge(options = {}) {
           activeSession: resolved,
           syncGlobal: true,
           allowedOsPasteApps: resolveAllowedOsPasteApps(),
+          accessibilityTrusted: cachedAccessibility.supported ? cachedAccessibility.trusted : undefined,
           onStateChanged: () => {
             broadcastState().catch(() => {});
           },
         });
+        if (result?.degradedReason === 'accessibility_untrusted') {
+          cachedAccessibility = { supported: true, trusted: false };
+        }
         return {
           ...result,
           state: getInitialState(page),
@@ -1276,9 +1314,10 @@ export async function startBridge(options = {}) {
       return;
     }
 
-    if (req.method === 'GET' && reqPath === '/health') {
+    if (req.method === 'GET' && (reqPath === '/health' || reqPath === '/status')) {
       const globalState = readGlobalSessions();
       const activeSession = readActiveSession(workspaceRoot);
+      const accessibility = await refreshAccessibility(reqPath === '/status');
       sendJson(200, {
         ok: true,
         pid: process.pid,
@@ -1290,8 +1329,25 @@ export async function startBridge(options = {}) {
         workspaceRoot,
         activeSession,
         lastActiveConversationId: globalState.lastActiveConversationId || activeSession?.conversationId || '',
+        accessibility: { ...accessibility },
         startedAt,
       });
+      return;
+    }
+
+    if (req.method === 'POST' && reqPath === '/accessibility/request') {
+      try {
+        const resA11y = await requestAccessibilityPermission();
+        cachedAccessibility = { supported: Boolean(resA11y.supported), trusted: Boolean(resA11y.trusted) };
+        broadcastState(true).catch(() => {});
+        sendJson(200, {
+          ok: true,
+          ...resA11y,
+          accessibility: { ...cachedAccessibility },
+        });
+      } catch (err) {
+        sendJson(500, { ok: false, error: err?.message || String(err) });
+      }
       return;
     }
 

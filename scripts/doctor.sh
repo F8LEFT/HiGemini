@@ -82,3 +82,12 @@ if curl -fsS --max-time 1 "http://127.0.0.1:19222/json/version" >/dev/null 2>&1;
 else
   warn "Mode A port 19222 unreachable" "Launch Antigravity via Mode A launcher configured in Plugins -> Hi Gemini"
 fi
+
+if [ "$(uname -s)" = "Darwin" ]; then
+  ax_ok="$(osascript -l JavaScript -e 'ObjC.import("ApplicationServices"); String(Boolean($.AXIsProcessTrusted()));' 2>/dev/null || echo "false")"
+  if [ "$ax_ok" = "true" ]; then
+    ok "macOS Accessibility permission granted"
+  else
+    warn "macOS Accessibility permission not granted" "Open Plugins -> Hi Gemini -> 🔑 唤起授权并打开系统设置"
+  fi
+fi

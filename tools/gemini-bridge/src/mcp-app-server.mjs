@@ -48,6 +48,7 @@ import {
 } from './session-store.mjs';
 
 import { detectLiveAntigravityConversation } from './mode-resolver.mjs';
+import { checkAccessibilityPermission, requestAccessibilityPermission } from './clipboard-helper.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -169,22 +170,45 @@ async function resolveScopedSession({ explicitConversationId = '', config = null
   return null;
 }
 
+function buildLauncherHint(debugPort) {
+  try {
+    const scan = scanLauncherSources({ debugPort });
+    const injectedWrapper = (scan.sources || []).find((s) => s && s.kind === 'wrapper' && s.isInjected && s.parsedPort === debugPort);
+    if (injectedWrapper) {
+      return { injected: true, launcherName: injectedWrapper.name || '', debugPort };
+    }
+    for (const target of Object.values(scan.generatedTargets || {})) {
+      if (target && target.exists && target.parsedPort === debugPort) {
+        return { injected: true, launcherName: path.basename(target.path || ''), debugPort };
+      }
+    }
+  } catch {}
+  return { injected: false, launcherName: '', debugPort };
+}
+
 /**
  * Returns strictly isolated state for the right side-pane launcher card:
  * ONLY the owning conversation's session & binding — never leaks other conversations' bindings.
  */
-async function collectScopedLauncherState({ conversationId = '' } = {}) {
+async function collectScopedLauncherState({ conversationId = '', forceRefresh = false } = {}) {
   const config = readBridgeConfig();
-  const status = await getDaemonStatus(WORKSPACE_ROOT, config);
-  const activeSession = await resolveScopedSession({ explicitConversationId: conversationId, config });
+  const debugPort = config.modeA?.port || 19222;
+  const [status, activeSession, accessibility] = await Promise.all([
+    getDaemonStatus(WORKSPACE_ROOT, config),
+    resolveScopedSession({ explicitConversationId: conversationId, config }),
+    checkAccessibilityPermission({ forceRefresh }),
+  ]);
   const activeWsRoot = activeSession?.workspaceRoot || WORKSPACE_ROOT;
   const binding = activeSession?.conversationId
     ? (getGlobalSessionBinding(activeSession.conversationId) || getSessionBinding(activeWsRoot, activeSession.conversationId))
     : null;
+  const launcherHint = buildLauncherHint(debugPort);
 
   return {
     workspaceRoot: activeWsRoot,
     status,
+    accessibility,
+    launcherHint,
     activeSession,
     binding,
     sessionSource: activeSession?.source || 'none',
@@ -211,9 +235,12 @@ function mergeBindingsList(activeSession, binding) {
   return Array.from(map.values()).sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
 }
 
-async function collectFullState() {
+async function collectFullState({ forceRefresh = false } = {}) {
   const config = readBridgeConfig();
-  const status = await getDaemonStatus(WORKSPACE_ROOT, config);
+  const [status, accessibility] = await Promise.all([
+    getDaemonStatus(WORKSPACE_ROOT, config),
+    checkAccessibilityPermission({ forceRefresh }),
+  ]);
   const activeSession = resolveLatestActiveSession();
   const activeWsRoot = activeSession?.workspaceRoot || WORKSPACE_ROOT;
   const binding = activeSession?.conversationId
@@ -233,6 +260,7 @@ async function collectFullState() {
     detectedLaunchers: detectedLaunchers.length > 0 ? detectedLaunchers : scanDesktopLaunchers(),
     launcherScan,
     status,
+    accessibility,
     activeSession,
     binding,
     bindings,
@@ -396,14 +424,32 @@ server.registerTool(
     inputSchema: {
       conversationId: z.string().optional(),
       scope: z.enum(['session', 'global']).optional(),
+      forceRefresh: z.boolean().optional(),
     },
     _meta: APP_ONLY,
   },
-  async ({ conversationId, scope } = {}) => {
+  async ({ conversationId, scope, forceRefresh = false } = {}) => {
     if (scope === 'session' || (typeof conversationId === 'string' && conversationId.trim().length > 0)) {
-      return appResult(await collectScopedLauncherState({ conversationId: conversationId || '' }));
+      return appResult(await collectScopedLauncherState({ conversationId: conversationId || '', forceRefresh }));
     }
-    return appResult(await collectFullState());
+    return appResult(await collectFullState({ forceRefresh }));
+  }
+);
+
+server.registerTool(
+  'bridge_request_accessibility',
+  {
+    title: 'Request macOS Accessibility Permission',
+    inputSchema: {},
+    _meta: APP_ONLY,
+  },
+  async () => {
+    const res = await requestAccessibilityPermission();
+    return appResult({
+      ok: true,
+      ...res,
+      accessibility: { supported: Boolean(res.supported), trusted: Boolean(res.trusted) },
+    });
   }
 );
 

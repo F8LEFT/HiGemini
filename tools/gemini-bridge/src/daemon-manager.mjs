@@ -113,6 +113,7 @@ export async function getDaemonStatus(workspaceRoot, config = {}) {
     controlPort,
     modeAPort,
     modeAReachable: Boolean(probeA.ok),
+    accessibility: health.ok && health.data?.accessibility ? health.data.accessibility : null,
     activeSession: health.ok ? (health.data?.activeSession || null) : null,
     startedAt: health.ok ? (health.data?.startedAt || null) : null,
   };

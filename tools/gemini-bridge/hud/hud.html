@@ -37,6 +37,7 @@
       <button type="button" class="ag-split-primary" id="ag-harvest-btn" title="无损提取最新回复的原尺寸图片/SVG 与 GFM Markdown 并回传反重力">📥 回传反重力</button>
     </div>
 
+    <button type="button" class="ag-a11y-pill-badge" id="ag-a11y-pill-badge" hidden="hidden" title="未授权 macOS 辅助功能权限，当前退回兼容填充极易触发拒答或漏传附件；点击展开授权引导">⚠️ 缺辅助权限</button>
     <button type="button" class="ag-min-btn" id="ag-minimize-btn" title="最小化到侧边圆标">—</button>
   </div>
 
@@ -44,6 +45,7 @@
   <div class="ag-gen-subpill" id="ag-gen-subpill" data-stage="hidden" hidden="hidden" role="status" aria-live="polite">
     <span class="ag-subpill-status" id="ag-subpill-status"></span>
     <span class="ag-subpill-sep" id="ag-subpill-sep"></span>
+    <button type="button" class="ag-subpill-auth" id="ag-subpill-auth" hidden="hidden">🔑 先点此授权再重发</button>
     <button type="button" class="ag-subpill-action" id="ag-subpill-action">⏹ 中断重发</button>
     <button type="button" class="ag-subpill-dismiss" id="ag-subpill-dismiss" hidden="hidden" aria-label="关闭重试提示" title="关闭">✕</button>
   </div>
@@ -143,6 +145,15 @@
       <span class="ag-ref-bar-label">🔗 日志提及:</span>
       <div class="ag-ref-bar-chips" id="ag-ref-bar-chips"></div>
       <button type="button" class="ag-ref-more-btn" id="ag-ref-more-btn" hidden="hidden">全部 0 项 ▸</button>
+    </div>
+
+    <!-- 不可关闭的 macOS 辅助功能权限警示横幅 -->
+    <div class="ag-a11y-banner" id="ag-a11y-banner" hidden="hidden" role="alert">
+      <span class="ag-a11y-banner-text" id="ag-a11y-banner-text">⚠️ 未授 macOS 辅助权限：当前退回兼容填充，极易触发 Gemini 拒答或漏传附件</span>
+      <div class="ag-a11y-banner-actions">
+        <button type="button" class="ag-a11y-auth-btn" id="ag-a11y-auth-btn">🔑 一键去授权</button>
+        <button type="button" class="ag-a11y-recheck-btn" id="ag-a11y-recheck-btn">↻ 重检</button>
+      </div>
     </div>
 
     <!-- 第 2 层：自动长高输入框（支持 ⌘V 直贴截图） -->

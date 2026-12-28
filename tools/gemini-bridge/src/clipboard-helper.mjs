@@ -968,3 +968,99 @@ export async function writeClipboardImageFile(filePath, options = {}) {
     return false;
   }
 }
+
+const ACCESSIBILITY_CACHE_DEFAULT_TTL_MS = 1500;
+let cachedAccessibilitySnapshot = null;
+let cachedAccessibilityAt = 0;
+
+/**
+ * Stateless read-only probe for macOS TCC Accessibility trust.
+ * Uses a short in-memory micro-cache (1500ms) only for the default execFile
+ * to avoid concurrent osascript bursts; never starts background timers.
+ */
+export async function checkAccessibilityPermission(options = {}) {
+  const {
+    platform = process.platform,
+    execFile = execFileAsync,
+    forceRefresh = false,
+    cacheTtlMs = ACCESSIBILITY_CACHE_DEFAULT_TTL_MS,
+    timeoutMs = 2500,
+  } = options;
+
+  if (platform !== 'darwin') {
+    return { supported: false, trusted: false };
+  }
+
+  const useCache = execFile === execFileAsync && !forceRefresh;
+  if (useCache && cachedAccessibilitySnapshot && (Date.now() - cachedAccessibilityAt) < cacheTtlMs) {
+    return { ...cachedAccessibilitySnapshot };
+  }
+
+  const jxa = 'ObjC.import("ApplicationServices"); String(Boolean($.AXIsProcessTrusted()));';
+  let trusted = false;
+  try {
+    const { stdout } = await execFile('osascript', ['-l', 'JavaScript', '-e', jxa], {
+      timeout: timeoutMs,
+    });
+    trusted = String(stdout || '').trim() === 'true';
+  } catch {
+    trusted = false;
+  }
+
+  const snapshot = { supported: true, trusted };
+  if (execFile === execFileAsync) {
+    cachedAccessibilitySnapshot = snapshot;
+    cachedAccessibilityAt = Date.now();
+  }
+  return snapshot;
+}
+
+/**
+ * Prompts macOS TCC Accessibility registration (kAXTrustedCheckOptionPrompt: true)
+ * and opens System Settings -> Privacy & Security -> Accessibility.
+ */
+export async function requestAccessibilityPermission(options = {}) {
+  const {
+    platform = process.platform,
+    execFile = execFileAsync,
+    timeoutMs = 4000,
+  } = options;
+
+  if (platform !== 'darwin') {
+    return { supported: false, trusted: false, openedSettings: false };
+  }
+
+  const jxa = [
+    'ObjC.import("ApplicationServices");',
+    'ObjC.import("Foundation");',
+    'const opts = $.NSDictionary.dictionaryWithObjectForKey($(true), $.kAXTrustedCheckOptionPrompt);',
+    'String(Boolean($.AXIsProcessTrustedWithOptions(opts)));',
+  ].join(' ');
+
+  let trusted = false;
+  try {
+    const { stdout } = await execFile('osascript', ['-l', 'JavaScript', '-e', jxa], {
+      timeout: timeoutMs,
+    });
+    trusted = String(stdout || '').trim() === 'true';
+  } catch {
+    trusted = false;
+  }
+
+  let openedSettings = false;
+  try {
+    await execFile('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'], {
+      timeout: timeoutMs,
+    });
+    openedSettings = true;
+  } catch {
+    openedSettings = false;
+  }
+
+  if (execFile === execFileAsync) {
+    cachedAccessibilitySnapshot = { supported: true, trusted };
+    cachedAccessibilityAt = Date.now();
+  }
+
+  return { supported: true, trusted, openedSettings };
+}
