@@ -6,7 +6,7 @@ import {
 
 const $ = (id) => document.getElementById(id);
 
-const app = new App({ name: 'Hi Gemini', version: '2.6.0' }, {});
+const app = new App({ name: 'Hi Gemini', version: '2.6.1' }, {});
 
 const BUDGET_PRESETS = {
   balanced: {
