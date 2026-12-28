@@ -1315,11 +1315,22 @@
       });
   }
 
-  function toggleRefAttachment(item) {
+  function preserveScrollTops(elements, fn) {
+    const saved = [];
+    for (const el of elements) {
+      if (el) saved.push([el, el.scrollTop]);
+    }
+    fn();
+    for (const [el, top] of saved) {
+      if (top > 0) el.scrollTop = top;
+    }
+  }
+
+  function toggleRefAttachment(item, options = {}) {
     if (!item || !item.relPath) return false;
     if (state.selectedRefAttachments.has(item.relPath)) {
       state.selectedRefAttachments.delete(item.relPath);
-      syncRefAttachmentViews();
+      syncRefAttachmentViews(options);
       return true;
     }
     if (getUsedAttachmentSlots() >= MAX_ATTACHMENTS) {
@@ -1333,7 +1344,7 @@
       category: item.category || 'code',
       turnNumbers: Array.isArray(item.turnNumbers) ? item.turnNumbers.slice() : [],
     });
-    syncRefAttachmentViews();
+    syncRefAttachmentViews(options);
     return true;
   }
 
@@ -1432,83 +1443,87 @@
 
   function renderWsRefSection() {
     if (!wsRefSection || !wsRefList) return;
-    while (wsRefList.firstChild) wsRefList.removeChild(wsRefList.firstChild);
-    const allRefs = getSelectedTurnReferencedFiles();
-    if (allRefs.length === 0) {
-      wsRefSection.hidden = true;
-      return;
-    }
-    if (wsRefTitle) {
-      wsRefTitle.textContent = `🔗 选中日志提及的文件（独立附件 · ${allRefs.length}）`;
-    }
-    const visibleRefs = allRefs.slice(0, 12);
-    for (const item of visibleRefs) {
-      const row = document.createElement('label');
-      row.className = 'ag-ws-file-item ag-ws-ref-item';
-      row.setAttribute('data-clickable', String(Boolean(item.clickable)));
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = state.selectedRefAttachments.has(item.relPath);
-      cb.addEventListener('change', () => {
-        const wantsOn = cb.checked;
-        const alreadyOn = state.selectedRefAttachments.has(item.relPath);
-        if (wantsOn !== alreadyOn) {
-          const ok = toggleRefAttachment(item);
-          if (!ok && wantsOn) {
-            cb.checked = false;
-          }
-        }
-      });
-
-      const iconSpan = document.createElement('span');
-      iconSpan.className = 'ag-ws-ref-icon';
-      iconSpan.textContent = refIconForPath(item.relPath);
-
-      const pSpan = document.createElement('span');
-      pSpan.className = 'ag-ws-file-path';
-      pSpan.textContent = item.relPath;
-
-      row.appendChild(cb);
-      row.appendChild(iconSpan);
-      row.appendChild(pSpan);
-
-      const srcBadge = document.createElement('span');
-      srcBadge.className = 'ag-ws-ref-src';
-      srcBadge.setAttribute('data-clickable', String(Boolean(item.clickable)));
-      srcBadge.textContent = item.clickable ? '🔗' : '反引号';
-      srcBadge.title = item.clickable ? '日志中可点击链接或 @ 引用' : '正文中反引号提及的数据/文档';
-      row.appendChild(srcBadge);
-
-      if (Array.isArray(item.turnNumbers) && item.turnNumbers.length > 0) {
-        const turnBadge = document.createElement('span');
-        turnBadge.className = 'ag-ws-ref-turn';
-        turnBadge.textContent = `#${item.turnNumbers[0]}`;
-        turnBadge.title = `来源轮次: ${item.turnNumbers.map((n) => `#${n}`).join(', ')}`;
-        row.appendChild(turnBadge);
+    preserveScrollTops([wsRefList, workspacePopover], () => {
+      while (wsRefList.firstChild) wsRefList.removeChild(wsRefList.firstChild);
+      const allRefs = getSelectedTurnReferencedFiles();
+      if (allRefs.length === 0) {
+        wsRefSection.hidden = true;
+        return;
       }
+      if (wsRefTitle) {
+        wsRefTitle.textContent = `🔗 选中日志提及的文件（独立附件 · ${allRefs.length}）`;
+      }
+      const visibleRefs = allRefs.slice(0, 12);
+      for (const item of visibleRefs) {
+        const row = document.createElement('label');
+        row.className = 'ag-ws-file-item ag-ws-ref-item';
+        row.setAttribute('data-clickable', String(Boolean(item.clickable)));
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = state.selectedRefAttachments.has(item.relPath);
+        cb.addEventListener('change', () => {
+          const wantsOn = cb.checked;
+          const alreadyOn = state.selectedRefAttachments.has(item.relPath);
+          if (wantsOn !== alreadyOn) {
+            const ok = toggleRefAttachment(item, { skipWsRefRebuild: true });
+            if (!ok && wantsOn) {
+              cb.checked = false;
+            }
+          }
+        });
 
-      const sSpan = document.createElement('span');
-      sSpan.className = 'ag-ws-file-size';
-      sSpan.textContent = formatBytes(item.sizeBytes);
-      row.appendChild(sSpan);
+        const iconSpan = document.createElement('span');
+        iconSpan.className = 'ag-ws-ref-icon';
+        iconSpan.textContent = refIconForPath(item.relPath);
 
-      row.addEventListener('mouseenter', () => {
-        if (pSpan.scrollWidth > pSpan.clientWidth + 1) {
-          showPathTooltip(row, item.relPath);
+        const pSpan = document.createElement('span');
+        pSpan.className = 'ag-ws-file-path';
+        pSpan.textContent = item.relPath;
+
+        row.appendChild(cb);
+        row.appendChild(iconSpan);
+        row.appendChild(pSpan);
+
+        const srcBadge = document.createElement('span');
+        srcBadge.className = 'ag-ws-ref-src';
+        srcBadge.setAttribute('data-clickable', String(Boolean(item.clickable)));
+        srcBadge.textContent = item.clickable ? '🔗' : '反引号';
+        srcBadge.title = item.clickable ? '日志中可点击链接或 @ 引用' : '正文中反引号提及的数据/文档';
+        row.appendChild(srcBadge);
+
+        if (Array.isArray(item.turnNumbers) && item.turnNumbers.length > 0) {
+          const turnBadge = document.createElement('span');
+          turnBadge.className = 'ag-ws-ref-turn';
+          turnBadge.textContent = `#${item.turnNumbers[0]}`;
+          turnBadge.title = `来源轮次: ${item.turnNumbers.map((n) => `#${n}`).join(', ')}`;
+          row.appendChild(turnBadge);
         }
-      });
-      row.addEventListener('mouseleave', hidePathTooltip);
 
-      wsRefList.appendChild(row);
-    }
-    wsRefSection.hidden = false;
+        const sSpan = document.createElement('span');
+        sSpan.className = 'ag-ws-file-size';
+        sSpan.textContent = formatBytes(item.sizeBytes);
+        row.appendChild(sSpan);
+
+        row.addEventListener('mouseenter', () => {
+          if (pSpan.scrollWidth > pSpan.clientWidth + 1) {
+            showPathTooltip(row, item.relPath);
+          }
+        });
+        row.addEventListener('mouseleave', hidePathTooltip);
+
+        wsRefList.appendChild(row);
+      }
+      wsRefSection.hidden = false;
+    });
   }
 
-  function syncRefAttachmentViews() {
+  function syncRefAttachmentViews(options = {}) {
     renderRefQuickBar();
     renderImages();
     if (state.wsPopoverOpen) {
-      renderWsRefSection();
+      if (!options || !options.skipWsRefRebuild) {
+        renderWsRefSection();
+      }
       renderWorkspaceSummary();
     }
     if (state.previewOpen) {
@@ -1599,39 +1614,41 @@
     }
     renderSddRiskBanner();
     if (!wsSddBundleRow) return;
-    while (wsSddBundleRow.firstChild) wsSddBundleRow.removeChild(wsSddBundleRow.firstChild);
-    const bundles = getSddBundlesMap();
-    const keys = Object.keys(bundles);
-    for (const key of keys) {
-      const entry = bundles[key];
-      const files = Array.isArray(entry && entry.files) ? entry.files : [];
-      if (files.length === 0) continue;
-      const active = state.selectedBundleKeys.includes(key);
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      pill.className = 'ag-ws-sdd-pill';
-      pill.setAttribute('data-active', String(active));
-      pill.setAttribute('aria-pressed', String(active));
-      pill.title = files.join('\n');
-      const sentMark = state.sentBundleKeys.includes(key) && !active ? ' · 已发' : '';
-      pill.textContent = `${entry.label || key} (${files.length})${active ? ' ✓' : sentMark}`;
-      pill.addEventListener('click', (e) => {
-        e.stopPropagation();
-        if (state.selectedBundleKeys.includes(key)) {
-          state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
-          dismissedBundleKeys.add(key);
-          autoAddedBundleKeys.delete(key);
-        } else {
-          state.selectedBundleKeys.push(key);
-          dismissedBundleKeys.delete(key);
-          autoAddedBundleKeys.delete(key);
-        }
-        renderSddWorkspaceHeader();
-        renderWorkspaceSummary();
-        renderImages();
-      });
-      wsSddBundleRow.appendChild(pill);
-    }
+    preserveScrollTops([workspacePopover], () => {
+      while (wsSddBundleRow.firstChild) wsSddBundleRow.removeChild(wsSddBundleRow.firstChild);
+      const bundles = getSddBundlesMap();
+      const keys = Object.keys(bundles);
+      for (const key of keys) {
+        const entry = bundles[key];
+        const files = Array.isArray(entry && entry.files) ? entry.files : [];
+        if (files.length === 0) continue;
+        const active = state.selectedBundleKeys.includes(key);
+        const pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'ag-ws-sdd-pill';
+        pill.setAttribute('data-active', String(active));
+        pill.setAttribute('aria-pressed', String(active));
+        pill.title = files.join('\n');
+        const sentMark = state.sentBundleKeys.includes(key) && !active ? ' · 已发' : '';
+        pill.textContent = `${entry.label || key} (${files.length})${active ? ' ✓' : sentMark}`;
+        pill.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.selectedBundleKeys.includes(key)) {
+            state.selectedBundleKeys = state.selectedBundleKeys.filter((k) => k !== key);
+            dismissedBundleKeys.add(key);
+            autoAddedBundleKeys.delete(key);
+          } else {
+            state.selectedBundleKeys.push(key);
+            dismissedBundleKeys.delete(key);
+            autoAddedBundleKeys.delete(key);
+          }
+          renderSddWorkspaceHeader();
+          renderWorkspaceSummary();
+          renderImages();
+        });
+        wsSddBundleRow.appendChild(pill);
+      }
+    });
   }
 
   function renderWorkspaceSummary() {
@@ -1657,66 +1674,68 @@
       }
     }
     if (!wsFileList) return;
-    while (wsFileList.firstChild) wsFileList.removeChild(wsFileList.firstChild);
-    const list = state.wsCandidates || [];
-    if (list.length === 0) {
-      const empty = document.createElement('div');
-      empty.className = 'ag-ws-file-size';
-      empty.textContent = '（未匹配到工作区文本文件）';
-      wsFileList.appendChild(empty);
-      return;
-    }
-    for (const item of list) {
-      const row = document.createElement('label');
-      row.className = 'ag-ws-file-item';
-      const cb = document.createElement('input');
-      cb.type = 'checkbox';
-      cb.checked = state.workspaceFiles.includes(item.relPath);
-      cb.addEventListener('change', () => {
-        if (cb.checked) {
-          if (!state.workspaceFiles.includes(item.relPath)) {
-            state.workspaceFiles.push(item.relPath);
+    preserveScrollTops([wsFileList, workspacePopover], () => {
+      while (wsFileList.firstChild) wsFileList.removeChild(wsFileList.firstChild);
+      const list = state.wsCandidates || [];
+      if (list.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'ag-ws-file-size';
+        empty.textContent = '（未匹配到工作区文本文件）';
+        wsFileList.appendChild(empty);
+        return;
+      }
+      for (const item of list) {
+        const row = document.createElement('label');
+        row.className = 'ag-ws-file-item';
+        const cb = document.createElement('input');
+        cb.type = 'checkbox';
+        cb.checked = state.workspaceFiles.includes(item.relPath);
+        cb.addEventListener('change', () => {
+          if (cb.checked) {
+            if (!state.workspaceFiles.includes(item.relPath)) {
+              state.workspaceFiles.push(item.relPath);
+            }
+          } else {
+            state.workspaceFiles = state.workspaceFiles.filter((p) => p !== item.relPath);
           }
-        } else {
-          state.workspaceFiles = state.workspaceFiles.filter((p) => p !== item.relPath);
+          renderSddRiskBanner();
+          renderWorkspaceSummary();
+          renderImages();
+        });
+        row.appendChild(cb);
+        if (item.gitStatus) {
+          const stSpan = document.createElement('span');
+          stSpan.className = 'ag-ws-file-status';
+          stSpan.setAttribute('data-status', item.gitStatus);
+          stSpan.textContent = item.gitStatus;
+          row.appendChild(stSpan);
         }
-        renderSddRiskBanner();
-        renderWorkspaceSummary();
-        renderImages();
-      });
-      row.appendChild(cb);
-      if (item.gitStatus) {
-        const stSpan = document.createElement('span');
-        stSpan.className = 'ag-ws-file-status';
-        stSpan.setAttribute('data-status', item.gitStatus);
-        stSpan.textContent = item.gitStatus;
-        row.appendChild(stSpan);
+        const pSpan = document.createElement('span');
+        pSpan.className = 'ag-ws-file-path';
+        pSpan.textContent = item.relPath;
+        row.appendChild(pSpan);
+        row.addEventListener('mouseenter', () => {
+          if (pSpan.scrollWidth > pSpan.clientWidth + 1) {
+            showPathTooltip(row, item.relPath);
+          }
+        });
+        row.addEventListener('mouseleave', hidePathTooltip);
+        if (Array.isArray(item.riskTags) && item.riskTags.length > 0) {
+          for (const rt of item.riskTags) {
+            const badge = document.createElement('span');
+            badge.className = 'ag-ws-risk-badge';
+            badge.setAttribute('data-category', rt.category || '');
+            badge.textContent = rt.label || rt.category;
+            row.appendChild(badge);
+          }
+        }
+        const sSpan = document.createElement('span');
+        sSpan.className = 'ag-ws-file-size';
+        sSpan.textContent = formatBytes(item.size);
+        row.appendChild(sSpan);
+        wsFileList.appendChild(row);
       }
-      const pSpan = document.createElement('span');
-      pSpan.className = 'ag-ws-file-path';
-      pSpan.textContent = item.relPath;
-      row.appendChild(pSpan);
-      row.addEventListener('mouseenter', () => {
-        if (pSpan.scrollWidth > pSpan.clientWidth + 1) {
-          showPathTooltip(row, item.relPath);
-        }
-      });
-      row.addEventListener('mouseleave', hidePathTooltip);
-      if (Array.isArray(item.riskTags) && item.riskTags.length > 0) {
-        for (const rt of item.riskTags) {
-          const badge = document.createElement('span');
-          badge.className = 'ag-ws-risk-badge';
-          badge.setAttribute('data-category', rt.category || '');
-          badge.textContent = rt.label || rt.category;
-          row.appendChild(badge);
-        }
-      }
-      const sSpan = document.createElement('span');
-      sSpan.className = 'ag-ws-file-size';
-      sSpan.textContent = formatBytes(item.size);
-      row.appendChild(sSpan);
-      wsFileList.appendChild(row);
-    }
+    });
   }
 
   async function refreshWorkspaceFiles(query = '') {
@@ -2110,152 +2129,154 @@
 
   function renderTurnPicker() {
     if (!tpList || !tpStatus) return;
-    while (tpList.firstChild) tpList.removeChild(tpList.firstChild);
+    preserveScrollTops([tpList], () => {
+      while (tpList.firstChild) tpList.removeChild(tpList.firstChild);
 
-    if (state.turnPickerLoading) {
-      if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
-      const loading = document.createElement('div');
-      loading.className = 'ag-tp-empty';
-      loading.textContent = '正在读取最近对话记录…';
-      tpList.appendChild(loading);
-      tpStatus.textContent = '正在读取近期记录…';
-      return;
-    }
-
-    if (state.turnPickerError) {
-      if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
-      const errEl = document.createElement('div');
-      errEl.className = 'ag-tp-empty';
-      errEl.textContent = `读取失败: ${state.turnPickerError}`;
-      tpList.appendChild(errEl);
-      tpStatus.textContent = '暂无法加载候选轮次';
-      return;
-    }
-
-    if (!Array.isArray(state.turnCandidates) || state.turnCandidates.length === 0) {
-      if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
-      const emptyEl = document.createElement('div');
-      emptyEl.className = 'ag-tp-empty';
-      emptyEl.textContent = '（暂无可提取的反重力纯对话记录）';
-      tpList.appendChild(emptyEl);
-      tpStatus.textContent = '暂无研发记录';
-      return;
-    }
-
-    const selectedSet = getEffectiveSelectedIdSet();
-    let selectedCount = 0;
-    let totalChars = 0;
-    let hasSelectedTrivial = false;
-
-    for (const item of state.turnCandidates) {
-      const isChecked = selectedSet.has(item.id);
-      if (isChecked) {
-        selectedCount += 1;
-        totalChars += Number(item.charCount) || 0;
-        if (item.isTrivial) hasSelectedTrivial = true;
-      }
-      const isExpanded = expandedTurnIds.has(item.id);
-
-      const row = document.createElement('div');
-      row.className = 'ag-tp-row';
-      row.setAttribute('data-checked', String(isChecked));
-      row.setAttribute('data-trivial', String(Boolean(item.isTrivial)));
-
-      const main = document.createElement('label');
-      main.className = 'ag-tp-row-main';
-
-      const checkbox = document.createElement('input');
-      checkbox.type = 'checkbox';
-      checkbox.checked = isChecked;
-      checkbox.addEventListener('change', () => {
-        const next = new Set(getEffectiveSelectedIdSet());
-        if (checkbox.checked) next.add(item.id);
-        else next.delete(item.id);
-        applySelectionSet(next);
-      });
-
-      const numSpan = document.createElement('span');
-      numSpan.className = 'ag-tp-num';
-      numSpan.textContent = `#${item.turnNumber}`;
-
-      main.appendChild(checkbox);
-      main.appendChild(numSpan);
-
-      if (item.tag && item.tag.type && item.tag.label) {
-        const tagSpan = document.createElement('span');
-        tagSpan.className = 'ag-tp-tag';
-        tagSpan.setAttribute('data-tag', item.tag.type);
-        tagSpan.textContent = item.tag.label;
-        main.appendChild(tagSpan);
-      } else if (item.isLatest) {
-        const latestSpan = document.createElement('span');
-        latestSpan.className = 'ag-tp-latest';
-        latestSpan.textContent = '最新';
-        main.appendChild(latestSpan);
+      if (state.turnPickerLoading) {
+        if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
+        const loading = document.createElement('div');
+        loading.className = 'ag-tp-empty';
+        loading.textContent = '正在读取最近对话记录…';
+        tpList.appendChild(loading);
+        tpStatus.textContent = '正在读取近期记录…';
+        return;
       }
 
-      const titleSpan = document.createElement('span');
-      titleSpan.className = 'ag-tp-text';
-      titleSpan.textContent = item.userTitle || '（无用户输入）';
-      titleSpan.title = item.userTitle || '';
-      main.appendChild(titleSpan);
+      if (state.turnPickerError) {
+        if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
+        const errEl = document.createElement('div');
+        errEl.className = 'ag-tp-empty';
+        errEl.textContent = `读取失败: ${state.turnPickerError}`;
+        tpList.appendChild(errEl);
+        tpStatus.textContent = '暂无法加载候选轮次';
+        return;
+      }
 
-      const previewPill = document.createElement('button');
-      previewPill.type = 'button';
-      previewPill.className = 'ag-tp-preview-pill';
-      previewPill.setAttribute('aria-expanded', String(isExpanded));
-      previewPill.title = isExpanded ? '收起净化后的正文预览' : '展开净化后的正文预览';
-      previewPill.textContent = `${formatCharCount(item.charCount)} ${isExpanded ? '▴' : '▾'}`;
-      previewPill.addEventListener('click', (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (expandedTurnIds.has(item.id)) expandedTurnIds.delete(item.id);
-        else expandedTurnIds.add(item.id);
-        renderTurnPicker();
-      });
+      if (!Array.isArray(state.turnCandidates) || state.turnCandidates.length === 0) {
+        if (tpStripTrivialBtn) tpStripTrivialBtn.hidden = true;
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'ag-tp-empty';
+        emptyEl.textContent = '（暂无可提取的反重力纯对话记录）';
+        tpList.appendChild(emptyEl);
+        tpStatus.textContent = '暂无研发记录';
+        return;
+      }
 
-      main.appendChild(previewPill);
-      row.appendChild(main);
+      const selectedSet = getEffectiveSelectedIdSet();
+      let selectedCount = 0;
+      let totalChars = 0;
+      let hasSelectedTrivial = false;
 
-      if (isExpanded) {
-        const detail = document.createElement('div');
-        detail.className = 'ag-tp-detail';
-        if (Array.isArray(item.referencedFiles) && item.referencedFiles.length > 0) {
-          const refRow = document.createElement('div');
-          refRow.className = 'ag-tp-ref-bar';
-          const refLabel = document.createElement('span');
-          refLabel.className = 'ag-tp-ref-label';
-          refLabel.textContent = '📎 本轮提及:';
-          refRow.appendChild(refLabel);
-          for (const ref of item.referencedFiles.slice(0, 6)) {
-            refRow.appendChild(createRefChipButton({
-              ...ref,
-              turnNumbers: item.turnNumber != null ? [item.turnNumber] : [],
-            }, { includeSize: true }));
-          }
-          detail.appendChild(refRow);
+      for (const item of state.turnCandidates) {
+        const isChecked = selectedSet.has(item.id);
+        if (isChecked) {
+          selectedCount += 1;
+          totalChars += Number(item.charCount) || 0;
+          if (item.isTrivial) hasSelectedTrivial = true;
         }
-        const pre = document.createElement('pre');
-        pre.className = 'ag-tp-detail-pre';
-        pre.textContent = item.sanitizedFullText || item.previewSnippet || '（无正文）';
-        detail.appendChild(pre);
-        row.appendChild(detail);
+        const isExpanded = expandedTurnIds.has(item.id);
+
+        const row = document.createElement('div');
+        row.className = 'ag-tp-row';
+        row.setAttribute('data-checked', String(isChecked));
+        row.setAttribute('data-trivial', String(Boolean(item.isTrivial)));
+
+        const main = document.createElement('label');
+        main.className = 'ag-tp-row-main';
+
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = isChecked;
+        checkbox.addEventListener('change', () => {
+          const next = new Set(getEffectiveSelectedIdSet());
+          if (checkbox.checked) next.add(item.id);
+          else next.delete(item.id);
+          applySelectionSet(next);
+        });
+
+        const numSpan = document.createElement('span');
+        numSpan.className = 'ag-tp-num';
+        numSpan.textContent = `#${item.turnNumber}`;
+
+        main.appendChild(checkbox);
+        main.appendChild(numSpan);
+
+        if (item.tag && item.tag.type && item.tag.label) {
+          const tagSpan = document.createElement('span');
+          tagSpan.className = 'ag-tp-tag';
+          tagSpan.setAttribute('data-tag', item.tag.type);
+          tagSpan.textContent = item.tag.label;
+          main.appendChild(tagSpan);
+        } else if (item.isLatest) {
+          const latestSpan = document.createElement('span');
+          latestSpan.className = 'ag-tp-latest';
+          latestSpan.textContent = '最新';
+          main.appendChild(latestSpan);
+        }
+
+        const titleSpan = document.createElement('span');
+        titleSpan.className = 'ag-tp-text';
+        titleSpan.textContent = item.userTitle || '（无用户输入）';
+        titleSpan.title = item.userTitle || '';
+        main.appendChild(titleSpan);
+
+        const previewPill = document.createElement('button');
+        previewPill.type = 'button';
+        previewPill.className = 'ag-tp-preview-pill';
+        previewPill.setAttribute('aria-expanded', String(isExpanded));
+        previewPill.title = isExpanded ? '收起净化后的正文预览' : '展开净化后的正文预览';
+        previewPill.textContent = `${formatCharCount(item.charCount)} ${isExpanded ? '▴' : '▾'}`;
+        previewPill.addEventListener('click', (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (expandedTurnIds.has(item.id)) expandedTurnIds.delete(item.id);
+          else expandedTurnIds.add(item.id);
+          renderTurnPicker();
+        });
+
+        main.appendChild(previewPill);
+        row.appendChild(main);
+
+        if (isExpanded) {
+          const detail = document.createElement('div');
+          detail.className = 'ag-tp-detail';
+          if (Array.isArray(item.referencedFiles) && item.referencedFiles.length > 0) {
+            const refRow = document.createElement('div');
+            refRow.className = 'ag-tp-ref-bar';
+            const refLabel = document.createElement('span');
+            refLabel.className = 'ag-tp-ref-label';
+            refLabel.textContent = '📎 本轮提及:';
+            refRow.appendChild(refLabel);
+            for (const ref of item.referencedFiles.slice(0, 6)) {
+              refRow.appendChild(createRefChipButton({
+                ...ref,
+                turnNumbers: item.turnNumber != null ? [item.turnNumber] : [],
+              }, { includeSize: true }));
+            }
+            detail.appendChild(refRow);
+          }
+          const pre = document.createElement('pre');
+          pre.className = 'ag-tp-detail-pre';
+          pre.textContent = item.sanitizedFullText || item.previewSnippet || '（无正文）';
+          detail.appendChild(pre);
+          row.appendChild(detail);
+        }
+
+        tpList.appendChild(row);
       }
 
-      tpList.appendChild(row);
-    }
+      if (tpStripTrivialBtn) {
+        tpStripTrivialBtn.hidden = !hasSelectedTrivial;
+      }
 
-    if (tpStripTrivialBtn) {
-      tpStripTrivialBtn.hidden = !hasSelectedTrivial;
-    }
-
-    if (selectedCount === 0) {
-      tpStatus.textContent = '未选研发记录（点击下方条目勾选附带）';
-    } else if (state.contextAsFileThreshold === 0 || totalChars > state.contextAsFileThreshold) {
-      tpStatus.textContent = `已选 ${selectedCount} 条 · 约 ${formatCharCount(totalChars)}（将以 .md 附件上传）`;
-    } else {
-      tpStatus.textContent = `已选 ${selectedCount} 条 · 约 ${formatCharCount(totalChars)}`;
-    }
+      if (selectedCount === 0) {
+        tpStatus.textContent = '未选研发记录（点击下方条目勾选附带）';
+      } else if (state.contextAsFileThreshold === 0 || totalChars > state.contextAsFileThreshold) {
+        tpStatus.textContent = `已选 ${selectedCount} 条 · 约 ${formatCharCount(totalChars)}（将以 .md 附件上传）`;
+      } else {
+        tpStatus.textContent = `已选 ${selectedCount} 条 · 约 ${formatCharCount(totalChars)}`;
+      }
+    });
   }
 
   async function refreshTranscriptPreview() {
@@ -2396,8 +2417,15 @@
     const text = promptInput.value.trim();
     const hasBundle = state.workspaceFiles.length > 0 || state.includeGitDiff || state.selectedBundleKeys.length > 0 || state.includeRepoBootstrap;
     const hasRefFiles = state.selectedRefAttachments.size > 0;
-    if (!text && state.images.length === 0 && !hasBundle && !hasRefFiles) {
-      showToast('请输入诉求、挂载文件/图片或勾选 @项目', 'warn', 3000);
+    const hasContext = Boolean(
+      includeContext && includeContext.checked && (
+        Array.isArray(state.selectedTurnIds)
+          ? state.selectedTurnIds.length > 0
+          : state.turns > 0
+      )
+    );
+    if (!text && state.images.length === 0 && !hasBundle && !hasRefFiles && !hasContext) {
+      showToast('请输入诉求、附带近期日志、挂载文件/图片或勾选 @项目', 'warn', 3000);
       promptInput.focus();
       return;
     }

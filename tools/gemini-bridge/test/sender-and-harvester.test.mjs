@@ -4336,3 +4336,128 @@ test('sendToGemini marks accessibilityTrusted=false and degradedReason=accessibi
     fs.rmSync(tmpGlobal, { recursive: true, force: true });
   }
 });
+
+test('buildPrompt and sendToGemini support text-free free-chat log-only fills without filler text and reject truly empty sends', async () => {
+  const selectors = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/selectors.json'), 'utf8'));
+  const promptsConfig = JSON.parse(fs.readFileSync(path.resolve(__dirname, '../config/prompts.json'), 'utf8'));
+
+  // buildPrompt: free mode + empty userInput + attached context -> empty string (no unsolicited filler)
+  assert.equal(
+    buildPrompt(promptsConfig, {
+      intentModeId: 'none',
+      userInput: '',
+      contextAttachedFilename: 'recent-dev-notes-999.md',
+      turnCount: 2,
+    }),
+    ''
+  );
+  // buildPrompt: free mode + empty userInput + partnerSkill -> @skill only
+  assert.equal(
+    buildPrompt(promptsConfig, {
+      intentModeId: 'none',
+      userInput: '',
+      contextAttachedFilename: 'recent-dev-notes-999.md',
+      turnCount: 2,
+      partnerSkill: 'hi-gemini-partner',
+      usePartnerSkill: true,
+    }),
+    '@hi-gemini-partner'
+  );
+  // buildPrompt: free mode + non-empty userInput -> preserves reference sentence
+  assert.equal(
+    buildPrompt(promptsConfig, {
+      intentModeId: 'none',
+      userInput: '看下日志',
+      contextAttachedFilename: 'recent-dev-notes-999.md',
+      turnCount: 2,
+    }),
+    '看下日志\n\n（我把近期 2 条相关的开发背景记录整理在了附件 `recent-dev-notes-999.md` 里，供你参考。）'
+  );
+
+  // sendToGemini end-to-end with empty userInput + 2 transcript turns
+  const tmpWs = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-empty-ctx-'));
+  const tmpGlobal = fs.mkdtempSync(path.join(os.tmpdir(), 'hg-empty-global-'));
+  const prevGlobal = process.env.HI_GEMINI_GLOBAL_DIR;
+  process.env.HI_GEMINI_GLOBAL_DIR = tmpGlobal;
+
+  try {
+    const transcriptPath = path.join(tmpWs, 'transcript.jsonl');
+    fs.writeFileSync(
+      transcriptPath,
+      [
+        JSON.stringify({ step_index: 0, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n排查登录接口 500 错误\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 1, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '已定位到 token 校验逻辑缺失。' }),
+        JSON.stringify({ step_index: 2, source: 'USER_EXPLICIT', type: 'USER_INPUT', content: '<USER_REQUEST>\n补上单测并回归验证\n</USER_REQUEST>' }),
+        JSON.stringify({ step_index: 3, source: 'MODEL', type: 'PLANNER_RESPONSE', content: '单测已全部通过。' }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    const emptyTranscriptPath = path.join(tmpWs, 'empty.jsonl');
+    fs.writeFileSync(emptyTranscriptPath, '', 'utf8');
+
+    const fakeInputEl = {
+      getBoundingClientRect: () => ({ left: 84, top: 718, width: 426, height: 24 }),
+    };
+    const makePage = () => ({
+      url: () => 'https://gemini.google.com/app/abc123def456',
+      isClosed: () => false,
+      on() {},
+      off() {},
+      async goto() {},
+      async evaluate() { return { previewCount: 0, loadingCount: 0, errorCount: 0 }; },
+      locator(sel) {
+        const isInput = sel.includes('contenteditable') || sel.includes('textarea');
+        const isFileInput = sel.includes("input[type='file']");
+        return {
+          first() { return this; },
+          nth() { return this; },
+          async count() { return (isInput || isFileInput) ? 1 : 0; },
+          async isVisible() { return isInput; },
+          async click() {},
+          async setInputFiles() {},
+          async evaluate(fn) { return fn(fakeInputEl); },
+        };
+      },
+    });
+
+    const res = await sendToGemini(
+      makePage(),
+      { intentModeId: 'none', userInput: '', turns: 2 },
+      {
+        workspaceRoot: tmpWs,
+        config: { modeB: { appUrl: 'https://gemini.google.com/app' }, sender: { osPaste: false, autoSubmit: false, contextAsFileThreshold: 0 } },
+        selectors,
+        promptsConfig,
+        activeSession: { conversationId: 'conv-empty-ctx', transcriptPath },
+        skipSessionRouting: true,
+        syncGlobal: true,
+        writeClipboardText: async () => true,
+      }
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.promptText, '');
+    assert.equal(res.attachmentCount, 1);
+
+    await assert.rejects(
+      () => sendToGemini(
+        makePage(),
+        { intentModeId: 'none', userInput: '', turns: 2 },
+        {
+          workspaceRoot: tmpWs,
+          config: { modeB: { appUrl: 'https://gemini.google.com/app' }, sender: { osPaste: false, autoSubmit: false } },
+          selectors,
+          promptsConfig,
+          activeSession: { conversationId: 'conv-truly-empty', transcriptPath: emptyTranscriptPath },
+          skipSessionRouting: true,
+          syncGlobal: true,
+        }
+      ),
+      /暂无可附带的近期日志/
+    );
+  } finally {
+    if (prevGlobal === undefined) delete process.env.HI_GEMINI_GLOBAL_DIR;
+    else process.env.HI_GEMINI_GLOBAL_DIR = prevGlobal;
+    fs.rmSync(tmpWs, { recursive: true, force: true });
+    fs.rmSync(tmpGlobal, { recursive: true, force: true });
+  }
+});

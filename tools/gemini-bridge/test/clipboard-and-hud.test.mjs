@@ -984,3 +984,18 @@ test('hud.html and hud.js implement four-touchpoint non-dismissible accessibilit
   assert.ok(js.includes("window.addEventListener('focus'"), 'hud.js must recheck accessibility on window focus');
   assert.ok(js.includes('handleRequestAccessibility'), 'hud.js must define handleRequestAccessibility');
 });
+
+test('hud.js preserves popover scroll position on checkbox toggle and allows text-free context-only send', () => {
+  const js = fs.readFileSync(path.join(HUD_DIR, 'hud.js'), 'utf8');
+  assert.ok(js.includes('function preserveScrollTops(elements, fn)'), 'hud.js must define preserveScrollTops');
+  assert.ok(js.includes('toggleRefAttachment(item, { skipWsRefRebuild: true })'), 'checkbox inside wsRefList must skip rebuilding wsRefList');
+  assert.ok(js.includes('if (!options || !options.skipWsRefRebuild)'), 'syncRefAttachmentViews must honor skipWsRefRebuild');
+  assert.ok(js.includes('preserveScrollTops([wsRefList, workspacePopover]'), 'renderWsRefSection must preserve scrollTop');
+  assert.ok(js.includes('preserveScrollTops([wsFileList, workspacePopover]'), 'renderWorkspaceCandidates must preserve scrollTop');
+  assert.ok(js.includes('preserveScrollTops([tpList]'), 'renderTurnPicker must preserve scrollTop');
+
+  const sendMatch = js.match(/async function handleSend\(\) \{([\s\S]*?)async function handleHarvest\(\)/);
+  assert.ok(sendMatch, 'handleSend block missing');
+  assert.ok(sendMatch[1].includes('const hasContext = Boolean('), 'handleSend must check hasContext');
+  assert.ok(sendMatch[1].includes('!hasRefFiles && !hasContext'), 'handleSend must allow text-free log-only sends');
+});

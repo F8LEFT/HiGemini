@@ -241,8 +241,11 @@ export function buildPrompt(promptsConfig, options = {}) {
     modeDirective = modeDirective ? `${modeDirective}${manifestGuidance}` : manifestGuidance;
   }
   const cleanUserInput = stripZeroWidthChars(String(userInput || '')).trim();
+  const contextRefNote = `（我把近期 ${turnCount || '几'} 条相关的开发背景记录整理在了附件 \`${contextAttachedFilename}\` 里，供你参考。）`;
   const userSection = contextAttachedFilename
-    ? `${cleanUserInput}\n\n（我把近期 ${turnCount || '几'} 条相关的开发背景记录整理在了附件 \`${contextAttachedFilename}\` 里，供你参考。）`
+    ? (cleanUserInput
+        ? `${cleanUserInput}\n\n${contextRefNote}`
+        : (isFreeMode ? '' : contextRefNote))
     : cleanUserInput;
 
   let rendered = String(template || '');
@@ -2935,6 +2938,10 @@ export async function sendToGemini(page, payload, deps) {
   }
 
   const extraDocFiles = [bundleFile, repoBootstrapFile, contextNotesFile, ...resolvedWorkspaceAttachments].filter(Boolean);
+
+  if (attachments.length === 0 && extraDocFiles.length === 0 && promptText.trim().length === 0) {
+    throw new Error('当前对话暂无可附带的近期日志，请输入内容或挂载附件');
+  }
 
   const debugSnapshot = {
     timestamp: new Date().toISOString(),
